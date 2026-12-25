@@ -1,0 +1,433 @@
+namespace wiki
+
+const GIT_WAIT_NS: u64 = 20_000_000_000
+/// How long Git gets to remove its own lock files after it was told to stop.
+const GIT_STOP_NS: u64 = 20_000_000_000
+const GIT_LOCK_S: i64 = 60
+/// Changes that wait for a commit. One commit takes at most `BATCH` of them.
+const QUEUE: str = ".wiki/git"
+const BATCH: u64 = 200
+
+/// The variables that point Git at another repository. `open_repo` asks Git itself whether there are more.
+const LOCAL_VARS: [str; 17] = ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX", "GIT_INTERNAL_SUPER_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE"]
+
+fn local_vars() -> Vec<str> {
+    let out: Vec<str> = []
+    for v in LOCAL_VARS { out.push(v.clone()) }
+    out
+}
+
+/// A Git command in the vault, without the variables in `unset`. Paths are plain paths and not patterns,
+/// and no hook of the repository runs.
+fn git_in(root: str, unset: Vec<str>, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/env")
+    for v in unset { cmd.args.push("-u"); cmd.args.push(v.clone()) }
+    for a in ["LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", root.clone()] { cmd.args.push(a.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    cmd
+}
+
+fn succeeded(o: std.sys.Output) -> bool { o.status == std.sys.Exit.Code { code: 0 } }
+
+/// Runs a command for at most `GIT_WAIT_NS`. Then it asks the command to end, because Git removes its
+/// lock files on SIGTERM and cannot on SIGKILL. Only a command that ignores this is killed.
+fn run_limited(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = std.sys.spawn_io(cmd, options)?
+    let ended = (try child.wait_within(GIT_WAIT_NS)).ok() ?? .None
+    if ended is .Some(_) { return std.sys.IoChild.close(move child)? }
+    let pid = child.pid().to_u64()
+    if pid > 0 {
+        let _: Option<()> = try std.sys.Process.kill(pid, std.os.SIGTERM)
+        let _: Option<Option<std.sys.Exit>> = try child.wait_within(GIT_STOP_NS)
+    }
+    std.sys.IoChild.abort(move child)
+    fail std.sys.IoError { path: "git", kind: .TimedOut }
+}
+
+/// A repository whose top folder is the vault. `unset` are the variables that its commands must not see.
+struct Repo { root: str, unset: Vec<str> }
+
+/// Runs one Git step, again for up to two seconds while another Git process holds the index of the
+/// repository. The refusal has the code `jammed` when a second try right away would end the same way.
+fn step(r: Repo, args: Vec<str>) -> std.sys.Output needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let cmd = git_in(r.root, r.unset, args)
+    let last = ""
+    for n in 0..21 {
+        if n > 0 { std.sys.Clock.sleep(std.time.nanos(100_000_000)) }
+        let done = run_limited(cmd) catch {
+            e => if e.kind is .TimedOut { fail refuse("jammed", "git was stopped after ${GIT_WAIT_NS / 1_000_000_000} seconds") } else { fail refuse("git", "git did not run") }
+        }
+        if succeeded(done) || !done.stderr.contains("index.lock") { return done }
+        last = short_error(done.stderr)
+    }
+    fail refuse("jammed", "git failed: $last")
+}
+
+fn output(r: Repo, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let done = step(r, args)?
+    if !succeeded(done) { fail refuse("git", "git failed: ${short_error("${done.stderr}\n${done.stdout}")}") }
+    done.stdout.clone()
+}
+
+pub fn has_git(root: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("$root/.git")).ok() ?? false }
+
+const NO_GIT: str = "The vault is not a Git repository"
+
+/// Refuses unless the vault is the top folder of its own repository. A broken `.git` folder would
+/// otherwise send the commits to a repository further up.
+fn open_repo(root: str) -> Repo needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    if !has_git(root) { fail refuse("git", NO_GIT) }
+    let r = Repo { root: root.clone(), unset: local_vars() }
+    for _ in 0..2 {
+        let said = output(r, ["rev-parse", "--local-env-vars", "--is-inside-work-tree", "--show-prefix"])?
+        let more = false
+        let inside = false
+        let prefix = ""
+        for line in said.lines() {
+            if line.starts_with("GIT_") && !line.contains("/") { if !r.unset.contains(line) { r.unset.push(line.clone()); more = true } }
+            else if line == "true" { inside = true }
+            else { prefix = line.clone() }
+        }
+        // A variable that this program did not know can have changed the answer, so ask again without it.
+        if more { continue }
+        if !inside || !prefix.is_empty() { break }
+        return r
+    }
+    fail refuse("git", "The vault is not the top folder of its own Git repository")
+}
+
+/// One change of the program. `paths` are the pages it wrote, moved or removed.
+@derive(std.Json)
+struct Change { what: str, by: str, paths: Vec<str> }
+
+/// A change that waits for its commit. `name` is its file in the queue; empty when it has none.
+pub struct Ticket { name: str, change: Change }
+
+fn Ticket.new(name: str, what: str, by: str, paths: Vec<str>) -> Ticket {
+    Ticket { name: name.clone(), change: Change { what: what.clone(), by: by.clone(), paths: paths.clone() } }
+}
+fn Ticket.twin(t: Ticket) -> Ticket { Ticket.new(t.name, t.change.what, t.change.by, t.change.paths) }
+
+// The life of a change on its way into Git is the name of its note in the queue folder:
+//   open: <name>.open; its writer still works on the files and holds the vault lock
+//   ready: <name>.ready; the files are in place, and any commit takes them along
+//   done: no note; the files are committed, or never can be
+// `begin` opens a note, `ready` hands it over, and `commit_waiting` removes it under the Git lock. A failed
+// commit leaves it ready, so the next one takes it again.
+
+/// Makes a folder for the program's own files. `.wiki` hides itself from Git, so nobody commits it by accident.
+pub fn own_folder(root: str, dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/$dir")?
+    if !std.sys.Fs.exists("$root/.wiki/.gitignore")? { std.sys.Fs.write_atomic("$root/.wiki/.gitignore", std.bytes.of_str("*\n"))? }
+    "$root/$dir"
+}
+
+/// Notes a change before it happens. The caller holds the vault lock, so an unfinished note of another
+/// writer belongs to one that was killed, and its files are committed with the next change.
+/// Losing a note is safe: `keep` commits the text of a page before the next change replaces it.
+fn begin(root: str, what: str, by: str, paths: Vec<str>) -> Ticket needs { std.sys.Fs, std.sys.Clock } {
+    let t = Ticket.new("", what, by, paths)
+    if !has_git(root) { return t }
+    // Without a note the change still goes into the commit of its own writer.
+    Ticket.new((try write_note(root, t.change)).ok() ?? "", what, by, paths)
+}
+
+fn write_note(root: str, change: Change) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = own_folder(root, QUEUE)?
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.contains(".open.blood-tmp-") { std.sys.Fs.remove("$dir/${e.name}")? }
+        else if e.name.ends_with(".open") { std.sys.Fs.rename("$dir/${e.name}", "$dir/${e.name[0..e.name.len() - 5]}.ready")? }
+    }
+    let base = "${std.sys.Clock.wall().ns}"
+    let name = base.clone()
+    let n: u64 = 1
+    while std.sys.Fs.exists("$dir/$name.ready")? { n += 1; name = "$base-$n" }
+    std.sys.Fs.write_atomic("$dir/$name.open", std.bytes.of_str(std.json.encode(change)))?
+    name
+}
+
+/// Lets the note go into a commit, once the files are in place. The caller still holds the vault lock.
+fn ready(root: str, t: Ticket) needs { std.sys.Fs } {
+    if !t.name.is_empty() { let _: Option<()> = try std.sys.Fs.rename("$root/$QUEUE/${t.name}.open", "$root/$QUEUE/${t.name}.ready") }
+}
+
+/// The oldest waiting changes, and always the one called `own` when it still waits.
+fn waiting_changes(root: str, own: str) -> Vec<Ticket> needs { std.sys.Fs } {
+    let out: Vec<Ticket> = []
+    for e in (try std.sys.Fs.list("$root/$QUEUE")).ok() ?? [] {
+        if !e.name.ends_with(".ready") { continue }
+        let name = e.name[0..e.name.len() - 6].clone()
+        if out.len() >= BATCH && name != own { continue }
+        let text = std.sys.Fs.read_text("$root/$QUEUE/${e.name}") ?? ""
+        match (try std.json.decode<Change>(text)) {
+            .Ok(c) => out.push(Ticket.new(name, c.what, c.by, c.paths)),
+            .Err(_) => drop_note(root, name),
+        }
+    }
+    out
+}
+
+fn drop_note(root: str, name: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.remove("$root/$QUEUE/$name.ready") }
+
+/// What Git says about some paths: `todo` differ from the last commit, `fresh` are those among them that
+/// Git does not know yet, and `refused` are files that do not go into Git, each with the reason.
+struct Look { todo: Vec<str>, fresh: Vec<str>, refused: Vec<(str, str)> }
+
+fn look_at(r: Repo, paths: Vec<str>) -> Look needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let out = Look { todo: [], fresh: [], refused: [] }
+    if paths.is_empty() { return out }
+    let ask: Vec<str> = ["ls-files", "-z", "--"]
+    let compare: Vec<str> = ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--"]
+    for p in paths { ask.push(p.clone()); compare.push(p.clone()) }
+    let known: Set<str> = Set.new()
+    for p in output(r, ask)?.split("\0") { known.insert(p.clone()) }
+    let differ: Set<str> = Set.new()
+    for line in output(r, compare)?.split("\0") {
+        if line.len() < 4 { continue }
+        let p = line[3..].clone()
+        if line.starts_with("??") { out.fresh.push(p.clone()) }
+        if differ.insert(p.clone()) { out.todo.push(p) }
+    }
+    // Git says nothing about an ignored file, or about one inside another repository.
+    for p in paths { if !known.contains(p) && !differ.contains(p) && !(inspect(r.root, p) is .Missing) { out.refused.push((p.clone(), REFUSED.clone())) } }
+    out
+}
+
+const REFUSED: str = "Git ignores this path, or it lies in another repository"
+const LEAK: str = "The text looks like it holds a secret, and Git would keep it for good. Take it out of the file"
+
+/// Where the present text of a file looks like it holds a secret; empty when it does not, or has no text.
+fn leak(root: str, path: str) -> str needs { std.sys.Fs } {
+    for s in find_secrets(path) { return "file name, ${s.name}" }
+    if !(inspect(root, path) is .File) { return "" }
+    let text = std.text.from_utf8_lossy((try std.sys.Fs.read("$root/$path")).ok() ?? [])
+    for s in find_secrets(text) { return "line ${s.line}, ${s.name}" }
+    ""
+}
+
+/// Commits the files of these changes, and nothing else that waits in the repository. Returns the paths
+/// that stay out, each with the reason. The caller holds the Git lock and not the vault lock, so a page
+/// can change or go meanwhile. Every state of it that Git reads is a whole text.
+fn commit_changes(r: Repo, changes: Vec<Ticket>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let paths: Vec<str> = []
+    for t in changes { for p in t.change.paths { if !paths.contains(p) { paths.push(p.clone()) } } }
+    let look = look_at(r, paths)?
+    let own: Vec<str> = []
+    // Somebody can have changed a waiting file by hand since the program checked its text.
+    for p in look.todo { if leak(r.root, p).is_empty() { own.push(p.clone()) } else { look.refused.push((p.clone(), LEAK.clone())) } }
+    look.todo = own.clone()
+    look.fresh = look.fresh.filter { p => own.contains(p) }
+    if !look.fresh.is_empty() {
+        // Unlike `add`, this takes a path that is gone by now without an error.
+        let add: Vec<str> = ["update-index", "--add", "--remove", "--"]
+        let ask: Vec<str> = ["ls-files", "-z", "--"]
+        for p in look.fresh { add.push(p.clone()); ask.push(p.clone()) }
+        let _ = output(r, add)?
+        let known = output(r, ask)?.split("\0")
+        own = []
+        for p in look.todo { if !look.fresh.contains(p) || known.contains(p) { own.push(p.clone()) } }
+    }
+    if own.is_empty() { return look.refused.clone() }
+
+    let lines: Vec<(str, str)> = []
+    for t in changes {
+        let mine = false
+        for p in t.change.paths { if own.contains(p) { mine = true } }
+        if mine { lines.push((one_line(t.change.what), if t.change.by.trim().is_empty() { "not named" } else { one_line(t.change.by) })) }
+    }
+    let commit: Vec<str> = ["-c", "commit.gpgSign=false", "commit", "-q", "--only", "-m"]
+    if lines.len() == 1 {
+        for a in ["wiki: ${lines[0].0}", "-m", "By: ${lines[0].1}"] { commit.push(a.clone()) }
+    } else {
+        let all: Vec<str> = []
+        for l in lines { all.push("${l.0}\nBy: ${l.1}") }
+        for a in ["wiki: ${lines.len()} changes", "-m", std.text.join(all, "\n\n")] { commit.push(a.clone()) }
+    }
+    commit.push("--")
+    for p in own { commit.push(p.clone()) }
+    let done = step(r, commit)?
+    if !succeeded(done) {
+        let same = false
+        for s in ["nothing to commit", "nothing added to commit", "no changes added to commit"] { if done.stdout.contains(s) { same = true } }
+        if done.stderr.contains("Please tell me who you are") { fail refuse("git", NO_NAME) }
+        if !same { fail refuse("git", "git failed: ${short_error("${done.stderr}\n${done.stdout}")}") }
+    }
+    look.refused.clone()
+}
+
+fn one_line(s: str) -> str { std.text.join(s.trim().lines(), " ") }
+
+const NO_NAME: str = "Git does not know your name yet. Run: git config --global user.name \"Your Name\" and git config --global user.email \"you@example.com\". The next change commits this one too"
+
+/// Commits everything that waits, with `own` among it, and returns the paths that stay out of Git, each
+/// with the reason. The caller holds the Git lock.
+fn commit_waiting(r: Repo, own: Ticket) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let all = waiting_changes(r.root, own.name)
+    if own.name.is_empty() { all.push(own.twin()) }
+    let refused: Vec<(str, str)> = []
+    let first = try { refused = commit_changes(r, all)?; refuse("", "") } catch { e => refuse(e.code, e.message) }
+    if first.code == "jammed" {
+        // Those who wait behind this one would run into the same wall one after the other.
+        let text = first.message.clone()
+        for t in all { text.push("\n${t.name}") }
+        let _: Option<()> = try std.sys.Fs.write_atomic("${r.root}/$QUEUE/jammed", std.bytes.of_str(text))
+        fail first
+    }
+    if !first.code.is_empty() {
+        // One file that Git cannot take must not hold back the changes of everybody else.
+        if all.len() < 2 { fail first }
+        all = [own.twin()]
+        refused = commit_changes(r, all)?
+    }
+    for t in all {
+        let left = false
+        for x in refused { if t.change.paths.contains(x.0) { left = true } }
+        // The writer of a refused file still waits for the answer, and drops the note itself.
+        if !t.name.is_empty() && (!left || t.name == own.name) { drop_note(r.root, t.name) }
+    }
+    refused
+}
+
+/// Commits a change and all others that wait. Returns why there is no commit; empty when all is well.
+/// The caller holds no lock.
+pub fn commit_ticket(root: str, t: Ticket) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try { commit_own(root, t)? } catch {
+        Failure { message, .. } => message.clone()
+        std.sys.IoError { path, kind } => if kind is .TimedOut { "Another process is still committing. The next change commits this one too" } else { "$kind: $path" }
+    }
+}
+
+fn commit_own(root: str, t: Ticket) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    if !has_git(root) { return NO_GIT }
+    let lock = take_lock(root, "git.lock", GIT_LOCK_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if !t.name.is_empty() {
+        // Whoever held the lock before may have committed this change already.
+        if !std.sys.Fs.exists("$root/$QUEUE/${t.name}.ready")? { return "" }
+        let jammed = (std.sys.Fs.read_text("$root/$QUEUE/jammed") ?? "").split("\n")
+        if jammed.contains(t.name) { return jammed[0].clone() }
+    }
+    for x in commit_waiting(open_repo(root)?, t)? { if t.change.paths.contains(x.0) { return "${x.0}: ${x.1}" } }
+    ""
+}
+
+/// The texts that a change is about to replace or move, by path and digest, and why some are not in Git.
+/// `secrets` are the files whose text is not in Git and must not go there, each with the place.
+pub struct Kept { texts: Map<str, str>, missing: Map<str, str>, secrets: Vec<(str, str)> }
+
+pub fn Kept.none() -> Kept { Kept { texts: Map.new(), missing: Map.new(), secrets: [] } }
+
+/// Why this file cannot go now; empty when it can.
+pub fn Kept.secret(k: Kept, path: str) -> str {
+    for s in k.secrets { if s.0 == path { return "$path was changed by hand and looks like it holds a secret (${s.1}). Its old text goes into the Git history with this change, so take the secret out of the file first" } }
+    ""
+}
+
+/// Stops a change that would put a secret into the Git history. Nothing is stored or committed yet.
+fn Kept.allow(k: Kept) fails { Failure } { for s in k.secrets { fail refuse("secret", k.secret(s.0)) } }
+
+const JUST_NOW: str = "It changed at the last moment"
+
+/// Why Git does not have this text of the page; empty when it has it.
+pub fn Kept.fault(k: Kept, path: str, sum: str) -> str {
+    if k.missing.get_view(path) is .Some(why) { return why.to_owned() }
+    if k.texts.get_view(path) is .Some(have) { if have == sum { return "" } }
+    JUST_NOW
+}
+
+fn text_sum(root: str, path: str) -> str needs { std.sys.Fs } {
+    if !(inspect(root, path) is .File) { return "" }
+    match (try std.sys.Fs.read("$root/$path")) { .Ok(b) => digest(b), .Err(_) => "" }
+}
+
+/// Makes sure that the present text of these files is in a commit, whoever wrote it. It runs before the
+/// vault lock is taken, because Git is slow. Under the lock the digests show whether the text is still the
+/// one that was committed. The caller holds no lock. With `whole` one secret stops it before any commit.
+pub fn keep(root: str, paths: Vec<str>, whole: bool) -> Kept needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let k = Kept.none()
+    let have: Vec<str> = []
+    for p in paths {
+        let sum = text_sum(root, p)
+        if !sum.is_empty() { k.texts.insert(p.clone(), sum); have.push(p.clone()) }
+    }
+    if have.is_empty() { return k }
+    let refused: Vec<(str, str)> = []
+    let why = try { refused = keep_in_git(root, have, whole, mut k)?; "" } catch {
+        Failure { message, .. } => message.clone()
+        std.sys.IoError { path, kind } => if kind is .TimedOut { "Another process is still committing" } else { "$kind: $path" }
+    }
+    for x in refused { k.missing.insert(x.0.clone(), x.1.clone()) }
+    for p in have {
+        if !why.is_empty() { k.missing.insert(p.clone(), why.clone()) }
+        // A text that changed during the commit is not known to be in it.
+        else if !k.missing.contains(p) && text_sum(root, p) != (k.texts.get_cloned(p) ?? "") { k.missing.insert(p.clone(), JUST_NOW.clone()) }
+    }
+    k
+}
+
+fn keep_in_git(root: str, paths: Vec<str>, whole: bool, mut k: Kept) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let r = open_repo(root)?
+    let look = look_at(r, paths)?
+    for p in look.todo { let at = leak(root, p); if !at.is_empty() { k.secrets.push((p.clone(), at)) } }
+    if whole && !k.secrets.is_empty() { return [] }
+    if look.todo.is_empty() { return look.refused.clone() }
+    let lock = take_lock(root, "git.lock", GIT_LOCK_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let what = if look.todo.len() == 1 { "keep the text of ${look.todo[0]}" } else { "keep the text of ${look.todo.len()} files" }
+    let refused = commit_waiting(r, Ticket.new("", what, "not known, the text was in the vault", look.todo))?
+    for x in look.refused { refused.push(x.clone()) }
+    refused
+}
+
+/// The generated lists that Git keeps. Two people who add pages would get a merge conflict in them.
+pub fn listed_in_git(root: str, dirs: Vec<str>, docs: Vec<Doc>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    if !has_git(root) { return out }
+    let ask: Vec<str> = ["ls-files", "-z", "--"]
+    for f in generated_files(dirs, docs) { ask.push(f.0.clone()) }
+    let .Ok(done) = try run_limited(git_in(root, local_vars(), ask)) else { return out }
+    for f in done.stdout.split("\0") { if !f.is_empty() && !is_handmade(root, f) { out.push(f.clone()) } }
+    out
+}
+
+/// An old page that was deleted, as `wiki-history:<path>@<commit>` names it.
+pub struct OldPage { path: str, commit: str }
+
+/// Reads the `wiki-history:` form; `.None` when it is not written correctly.
+pub fn old_page(value: str) -> Option<OldPage> {
+    if !value.starts_with("wiki-history:") { return .None }
+    let rest = value[13..].clone()
+    let .Some(at) = (try rest.rfind("@")).ok() else { return .None }
+    let path = rest[0..at].clone()
+    let commit = rest[at + 1..].clone()
+    if commit.len() < 7 || commit.len() > 40 { return .None }
+    for i in 0..commit.len() { if std.enc.hex_nibble(commit.byte(i)) is .None { return .None } }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return .None } }
+    .Some(OldPage { path, commit })
+}
+
+/// The files of old commits, read from Git once for each commit. `.None` stands for a commit that Git cannot read.
+pub struct History { commits: Map<str, Option<Set<str>>> }
+
+pub fn History.new() -> History { History { commits: Map.new() } }
+
+/// Whether the old page is in its commit; `.None` when Git cannot tell.
+pub fn History.holds(mut h: History, root: str, page: OldPage) -> Option<bool> needs { std.sys.Process } {
+    if !h.commits.contains(page.commit) {
+        let files: Option<Set<str>> = .None
+        if (try run_limited(git_in(root, local_vars(), ["ls-tree", "-r", "-z", "--name-only", page.commit.clone()]))) is .Ok(done) {
+            if succeeded(done) {
+                let all: Set<str> = Set.new()
+                for f in done.stdout.split("\0") { all.insert(f.clone()) }
+                files = .Some(all)
+            }
+        }
+        h.commits.insert(page.commit.clone(), files)
+    }
+    let .Some(entry) = h.commits.get_view(page.commit) else { return .None }
+    match entry { .Some(all) => .Some(all.contains(page.path)), .None => .None }
+}

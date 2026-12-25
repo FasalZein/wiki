@@ -1,0 +1,158 @@
+namespace wiki
+
+const MAX_WORD: u64 = 128
+
+/// Folds a plural: `worktrees` and `worktree` are one word, `status` and `class` stay as they are.
+fn fold_plural(mut w: std.bytes.Bytes) {
+    let n = w.len()
+    if n < 4 { return }
+    let b = w.view_of()
+    if b[n - 1] != 's' { return }
+    let before = b[n - 2]
+    if before == 's' || before == 'u' || before == 'i' { return }
+    if n > 4 && before == 'e' && b[n - 3] == 'i' {
+        w.truncate(n - 3)
+        w.push_byte('y')
+    } else { w.truncate(n - 1) }
+}
+
+fn put_lower(text: str, from: u64, to: u64, mut w: std.bytes.Bytes) {
+    w.clear()
+    let b: [u8] = text
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c < 128 {
+            w.push_byte(std.text.ascii_lower(c))
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            w.push_str(std.text.lower(text[i..i + d.len]))
+            i = i + d.len
+        }
+    }
+    fold_plural(mut w)
+}
+
+/// Calls `emit(word, whole)` for each word: a run of letters and digits, in lower case, plural folded.
+/// A camelCase run also gives its parts, with `whole` false. Runs over 128 bytes are left out.
+pub fn words(text: str, mut w: std.bytes.Bytes, emit: ([u8], bool) -> ()) {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len {
+        let from = i
+        let humps = false
+        while i < b.len {
+            let c = b[i]
+            if c < 128 {
+                if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { break }
+                if c >= 'A' && c <= 'Z' && i > from && b[i - 1] >= 'a' && b[i - 1] <= 'z' { humps = true }
+                i += 1
+            } else {
+                let d = std.text.decode_char(text, i)
+                if !std.text.is_alphanumeric(d.c) { break }
+                i = i + d.len
+            }
+        }
+        if i == from {
+            i = if b[i] < 128 { i + 1 } else { std.text.decode_char(text, i).len + i }
+            continue
+        }
+        if i - from > MAX_WORD { continue }
+        put_lower(text, from, i, mut w)
+        emit(w.view_of(), true)
+        if !humps { continue }
+        let part = from
+        for k in from + 1..i + 1 {
+            if k == i || (b[k] >= 'A' && b[k] <= 'Z' && b[k - 1] >= 'a' && b[k - 1] <= 'z') {
+                put_lower(text, part, k, mut w)
+                emit(w.view_of(), false)
+                part = k
+            }
+        }
+    }
+}
+
+/// Calls `emit(left, right)` for each two whole words that stand side by side.
+pub fn pairs(text: str, mut w: std.bytes.Bytes, emit: ([u8], [u8]) -> ()) {
+    let left = std.bytes.Bytes.new()
+    words(text, mut w) { word, whole =>
+        if whole {
+            if !left.is_empty() { emit(left.view_of(), word) }
+            left.clear()
+            left.push_bytes(word)
+        }
+    }
+}
+
+/// Word endings and the letters that must stay in front of them. The first one that fits is cut, once.
+const ENDINGS: [(str, u64); 23] = [
+    ("ization", 3), ("isation", 3), ("ational", 3), ("ating", 3), ("ation", 3), ("ated", 3), ("ator", 3), ("ates", 3), ("ate", 3), ("ment", 3), ("ness", 3),
+    ("able", 3), ("ible", 3), ("ing", 3), ("ion", 3), ("ied", 3), ("ier", 3), ("ed", 3), ("er", 4), ("or", 4), ("al", 4), ("ly", 4), ("ive", 4),
+]
+
+fn has_vowel(word: [u8]) -> bool {
+    for c in word { if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y' { return true } }
+    false
+}
+
+/// Puts the stem of a word from `words` into `out`: `migrate` and `migration` both give `migr`. Only English
+/// letters are cut. Words with one stem share their first three letters, so they stand close together in the index.
+pub fn stem(word: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(word)
+    if word.len < 4 { return }
+    for c in word { if c < 'a' || c > 'z' { return } }
+    for e in ENDINGS {
+        let end: [u8] = e.0
+        if word.len < end.len + e.1 { continue }
+        let rest = word.len - end.len
+        if word[rest..] != end || !has_vowel(word[0..rest]) { continue }
+        out.truncate(rest)
+        if e.0 == "ied" || e.0 == "ier" { out.push_byte('y') }
+        let n = out.len()
+        let last = out.view_of()[n - 1]
+        if n > 3 && last == out.view_of()[n - 2] && last != 'l' && last != 's' && last != 'z' { out.truncate(n - 1) }
+        break
+    }
+    if out.len() > 3 && out.view_of()[out.len() - 1] == 'e' { out.truncate(out.len() - 1) }
+    if out.len() > 3 && out.view_of()[out.len() - 1] == 'y' {
+        out.truncate(out.len() - 1)
+        out.push_byte('i')
+    }
+}
+
+/// English words that tell nothing about the page somebody looks for.
+const COMMON: [str; 90] = ["a", "an", "the", "this", "that", "these", "those", "it", "its", "they", "them", "their", "we", "us", "our", "you", "your", "i", "me", "my", "he", "she", "who", "whom", "whose", "which", "what", "when", "where", "why", "how", "do", "does", "did", "done", "is", "are", "was", "were", "be", "been", "being", "am", "has", "have", "had", "having", "can", "could", "should", "would", "will", "shall", "may", "might", "must", "to", "of", "in", "on", "at", "by", "for", "from", "with", "into", "onto", "out", "up", "as", "and", "or", "but", "if", "than", "then", "so", "not", "no", "there", "here", "about", "ever", "never", "some", "any", "own", "get", "gets", "got"]
+
+pub fn is_common(word: str) -> bool {
+    let low = std.text.ascii_lower_str(word)
+    for c in COMMON { if c == low { return true } }
+    false
+}
+
+/// The distinct words of a query, in order. Common words are left out, so that a question ranks like its
+/// key words, unless the query has nothing else.
+pub fn query_words(text: str) -> Vec<Vec<u8>> {
+    let plain = ""
+    // Only words that stand alone: `not` in `do-not-track` or `how.md` belongs to a name.
+    for part in text.split(" ") {
+        let bare = part.trim()
+        while bare.ends_with("?") || bare.ends_with(",") || bare.ends_with(".") || bare.ends_with("!") { bare = bare[0..bare.len() - 1].clone() }
+        if !is_common(bare) { plain.push(part); plain.push(" ") }
+    }
+    let kept = distinct_words(plain)
+    if kept.is_empty() { distinct_words(text) } else { kept }
+}
+
+fn distinct_words(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let w = std.bytes.Bytes.new()
+    words(text, mut w) { word, whole =>
+        if whole {
+            let owned = word.to_vec()
+            if !out.contains(owned) { out.push(owned) }
+        }
+    }
+    out
+}

@@ -1,0 +1,203 @@
+namespace wiki
+
+pub const TYPES: [str; 6] = ["Project", "Topic", "Decision", "Runbook", "Lesson", "Source"]
+
+/// A page: its header as the program understands it, the whole header as data, and the body.
+/// Header keys that the program does not know stay in `data` and are never refused.
+pub struct Page {
+    kind: str,
+    title: str,
+    description: str,
+    status: str,
+    trust: str,
+    /// Who checked an earlier text of the page: the text changed since. Empty when no check is out of date.
+    outdated: str,
+    /// True when the owner approved this text or an earlier one, so only the owner replaces it.
+    owned: bool,
+    verified: Stamp,
+    generated: Stamp,
+    stale_after: str,
+    superseded_by: str,
+    applies_to: Vec<str>,
+    sources: Vec<str>,
+    asked_as: Vec<str>,
+    suggested_to: str,
+    suggested_base: str,
+    suggested_at: str,
+    data: std.json.Value,
+    body: str,
+}
+
+/// Who did something, and when. Both are empty when the header does not say. `text` is the digest of the page
+/// that somebody checked, without the `verified` key itself.
+@derive(std.Json, std.Eq)
+pub struct Stamp { by: str = "", at: str = "", @std.Json(omit_empty: true) text: str = "" }
+
+pub const UNVERIFIED: str = "unverified"
+pub const MACHINE: str = "machine-confirmed"
+pub const OWNER: str = "owner-reviewed"
+pub const CHANGED: str = "changed-since-check"
+
+/// The entries of a value that is either one item or a list of items.
+fn items_of(data: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(v) = data.get_view(key) else { return out }
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(one) { out.push(one.to_owned()) } }
+    } else if !v.is_null() { out.push(v.to_owned()) }
+    out
+}
+
+fn stamp_of(v: std.json.Value) -> Stamp { Stamp { by: text_field(v, "by"), at: text_field(v, "at"), text: text_field(v, "text") } }
+
+/// True for a name that says a person approved, also with other case or blanks: a reader in Obsidian
+/// would take `Human: owner` for the owner.
+pub fn is_human(by: str) -> bool {
+    let plain = ""
+    for c in by.chars() {
+        if is_space(c) || (c >= 0x2000 && c <= 0x200F) || c == 0x202F || c == 0x2060 || c == 0x3000 || c == 0xFEFF { continue }
+        if plain.len() > 8 { break }
+        plain.push(if c < 128 { std.text.ascii_lower_str(std.text.from_utf8_lossy([c.to_u8()])) } else { "?" })
+    }
+    plain.starts_with("human:")
+}
+
+/// Reads a page. Only a missing or broken header fails; wrong values are for `check` to report.
+pub fn read_page(text: str) -> Page fails { Problem } {
+    let note = parse_note(text)?
+    let data = note.data.clone()
+    let trust = UNVERIFIED
+    let verified = Stamp {}
+    let outdated = ""
+    let owned = false
+    let now = ""
+    for v in items_of(data, "verified") {
+        let s = stamp_of(v)
+        if s.by.is_empty() { continue }
+        let kind = if is_human(s.by) { OWNER } else { MACHINE }
+        if kind == OWNER { owned = true }
+        // An entry without a digest comes from another program or an older page, and nobody can test it.
+        if !s.text.is_empty() {
+            if now.is_empty() { now = seal_of(text) }
+            if s.text != now { kind = CHANGED; outdated = s.by.clone() }
+        }
+        // The owner counts most, then a check of this text. Among equals the latest counts. Times of one form sort as text.
+        let better = trust == UNVERIFIED || (trust == CHANGED && kind != CHANGED) || (trust == MACHINE && kind == OWNER)
+        if better || (trust == kind && std.text.cmp(verified.at, s.at) is .Less) { verified = s; trust = kind }
+    }
+    let generated = Stamp {}
+    if data.get_view("generated") is .Some(g) { generated = stamp_of(g) }
+    let applies_to: Vec<str> = []
+    for v in items_of(data, "applies_to") { applies_to.push(v.as_str() ?? "") }
+    let sources: Vec<str> = []
+    for v in items_of(data, "sources") { sources.push(text_field(v, "resource")) }
+    // Other shapes and entries are for `check` to report.
+    let asked_as: Vec<str> = []
+    if data.get_view("asked_as") is .Some(all) {
+        if all.is_array() { for i in 0..all.len() { if all.at_view(i) is .Some(v) { if v.as_str() is .Some(s) { asked_as.push(s.clone()) } } } }
+    }
+    let to = ""
+    let base = ""
+    let at = ""
+    if data.get_view("suggested") is .Some(s) { to = text_field(s, "to"); base = text_field(s, "base"); at = text_field(s, "at") }
+    Page {
+        kind: text_field(data, "type"), title: text_field(data, "title"), description: text_field(data, "description"),
+        status: text_field(data, "status"), trust, outdated, owned, verified, generated, stale_after: text_field(data, "stale_after"),
+        superseded_by: text_field(data, "superseded_by"), applies_to, sources, asked_as,
+        suggested_to: to, suggested_base: base, suggested_at: at, data, body: note.body.clone(),
+    }
+}
+
+/// Reads a page like `read_page`. Without the strict rules a text without a header is a page too.
+pub fn read_any(text: str, strict: bool) -> Page fails { Problem } {
+    if strict || !(split_note(text) is .None) { return read_page(text)? }
+    let page = read_page("---\ntitle: \"\"\n---\n")?
+    page.body = text.clone()
+    page.data = std.json.object().finish()
+    page
+}
+
+/// Nanoseconds since 1970 of a date or a date with time; `.None` when it is neither.
+pub fn time_of(s: str) -> Option<i64> {
+    let full = if s.len() == 10 { "${s}T00:00:00Z" } else { s.clone() }
+    match (try std.time.parse_rfc3339(full)) { .Ok(t) => .Some(t.ns), .Err(_) => .None }
+}
+
+/// Whole days from `t` to `now`. The nanoseconds of a very old date and of today are too far apart for one number.
+pub fn days_since(t: i64, now: i64) -> i64 {
+    let day: i64 = 86_400 * 1_000_000_000
+    if t < 0 { now / day - t / day } else { (now - t) / day }
+}
+
+/// True when the page names a day after which it needs a new check, and that day has passed.
+pub fn is_stale(stale_after: str, now: i64) -> bool {
+    match time_of(stale_after) { .Some(t) => t < now, .None => false }
+}
+
+/// The current time to the second, as the headers write it.
+pub fn stamp_now(now: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: now - now % 1_000_000_000 }) }
+
+// Header edits work on the text, so that every other byte of the page stays as its author wrote it.
+
+fn names_key(line: str, key: str) -> bool { line.starts_with("$key:") || line.starts_with("\"$key\":") || line.starts_with("'$key':") }
+
+/// The page text without one top-level header key, and with `line` as the last header line when it is not empty.
+fn edit_header(text: str, key: str, line: str) -> Option<str> {
+    let .Some(s) = split_note(text) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(text.len() + line.len() + 1)
+    let b: [u8] = text
+    out.push_bytes(b[0..s.yaml_from])
+    let at = s.yaml_from
+    let dropping = false
+    while at < s.yaml_to {
+        let end = std.num.min(line_end(b, at) + 1, s.yaml_to)
+        let c = b[at]
+        let inside = c == ' ' || c == '\t' || c == '-' || c == '\n' || c == '\r' || c == ']' || c == '}'
+        if !inside { dropping = names_key(text[at..end], key) }
+        if !dropping { out.push_bytes(b[at..end]) }
+        at = end
+    }
+    if !line.is_empty() { out.push_str(line); out.push_byte('\n') }
+    out.push_bytes(b[s.yaml_to..])
+    (try out.to_str()).ok()
+}
+
+/// The digest of a page without its `verified` key. A check that names it counts for this very text only.
+pub fn seal_of(text: str) -> str { digest(std.bytes.of_str(edit_header(text, "verified", "") ?? text)) }
+
+fn without(data: std.json.Value, names: Vec<str>) -> str {
+    let out = std.json.object()
+    if data is .Object { keys, values } {
+        for i in 0..keys.len() { if !names.contains(keys.get(i)) { out.push(keys.get(i).clone(), values.get(i).clone()) } }
+    }
+    out.finish().encode()
+}
+
+/// True when two texts say the same: the body and every header key but those that tell how and when it was made.
+pub fn same_page(a: Page, b: Page) -> bool {
+    a.body == b.body && without(a.data, ["suggested", "generated"]) == without(b.data, ["suggested", "generated"])
+}
+
+/// Sets one header key like `set_header`. A text without a header gets one.
+pub fn put_header(text: str, key: str, value: str) -> str fails { Problem } {
+    if split_note(text) is .None { "---\n$key: $value\n---\n$text" } else { set_header(text, key, value)? }
+}
+
+/// Removes one header key like `set_header`. A header that held nothing else goes away with it.
+pub fn drop_header(text: str, key: str) -> str fails { Problem } {
+    let note = parse_note(text)?
+    if note.data is .Object { keys, .. } { if keys.len() == 1 && keys.get(0) == key { return note.body.clone() } }
+    set_header(text, key, "")?
+}
+
+/// Sets one header key to `value` in YAML form, or removes it when `value` is empty. The result is read
+/// back: when any other key or the body would change, the edit is refused.
+pub fn set_header(text: str, key: str, value: str) -> str fails { Problem } {
+    let bad = Problem { path: "", rule: "header.edit", message: "Cannot change \"$key\" in this header safely; write the header in plain block form" }
+    let before = parse_note(text)?
+    let .Some(out) = edit_header(text, key, if value.is_empty() { "" } else { "$key: $value" }) else { fail bad }
+    let after = parse_note(out)?
+    if without(before.data, [key.clone()]) != without(after.data, [key.clone()]) || before.body != after.body { fail bad }
+    if value.is_empty() != (after.data.get_view(key) is .None) { fail bad }
+    out
+}

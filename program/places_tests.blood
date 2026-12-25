@@ -1,0 +1,112 @@
+namespace wiki
+
+const STARTS: [str; 8] = ["ghp_", "sk-proj-", "xoxb-", "", "password: ", "Authorization: Bearer ", "API_TOKEN=", "\"client_secret\":\""]
+const AROUND: [str; 6] = ["", " ", "über ", "see (", "`", "the token "]
+
+/// Letters and digits, with at least one of each in every eight.
+fn random_key(mut t: std.Tape, n: u64) -> str {
+    let out = ""
+    let set = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    for i in 0..n {
+        let k = if i % 8 == 0 { t.pick(26) } else if i % 8 == 1 { 52 + t.pick(10) } else { t.pick(62) }
+        out.push(set[k..k + 1])
+    }
+    out
+}
+
+test "no eight characters of a key survive masking" {
+    verify.property(name: "mask_hides", seed: 3, trials: 2000) { mut t =>
+        let key = random_key(mut t, t.uint_span(24, 60))
+        let line = "${AROUND[t.pick(AROUND.len())]}${STARTS[t.pick(STARTS.len())]}$key${[" and more", "\"", ")", ""][t.pick(4)]}"
+        let shown = mask(line)
+        let ok = shown.contains("[masked]")
+        for i in 0..key.len() - 7 { if shown.contains(key[i..i + 8]) { ok = false } }
+        ok
+    }
+}
+
+test "masking hides short passwords and logins, and leaves plain text alone" {
+    for bad in ["password: hunter2", "the password is hunter2", "--token abc123def", "postgres://me:pw@db/x", "Cookie: a=b12345"] { assert mask(bad).contains("[masked]") }
+    assert !mask("postgres://me:pw@db/x").contains("pw")
+    assert mask("-----BEGIN RSA ".concat("PRIVATE KEY----- abc")) == "[masked]"
+    for good in ["The token cost of each tool", "projects/web-shop/slices/slice-0024-checkpoint-provider.md", "worktree removal in 2026-12-25T10:00:00Z", "über — класс", ""] { assert mask(good) == good }
+}
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// One log line, and the text that a user or an assistant says in it.
+fn some_line(mut t: std.Tape, i: u64) -> (str, str) {
+    let said = "${some_words(mut t, 4)}\n${some_words(mut t, 3)}"
+    let head = "{\"type\":\"message\",\"id\":\"$i\",\"parentId\":null,\"timestamp\":\"2026-12-01T00:${10 + i}:00.000Z\",\"message\":{\"role\":"
+    let filler = "lock worktree ".repeat(t.uint_span(0, 9000))
+    match t.pick(6) {
+        0 => ("$head\"user\",\"content\":${quoted(said)}}}", said),
+        1 => ("$head\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"safety lock\"},{\"type\":\"text\",\"text\":${quoted(said)}},{\"type\":\"toolCall\",\"arguments\":{\"text\":\"safety lock\"}}]}}", said),
+        2 => ("$head\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"$filler\"}]}}", ""),
+        3 => ("$head\"user\",\"content\":[{\"type\":\"text\",\"text\":${quoted("$filler\n$said")}}]}}", "$filler\n$said"),
+        4 => ("{\"type\":\"custom\",\"data\":\"safety lock\"}", ""),
+        _ => ("$head\"system\",\"content\":\"safety lock\"}}", ""),
+    }
+}
+
+fn session_agrees(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/w/a\"}\n"
+    let query = query_words("safety lock")
+    let w = std.bytes.Bytes.new()
+    let words: u64 = 0
+    let when = ""
+    for i in 0..t.uint_span(0, 12) {
+        let line = some_line(mut t, i)
+        text.push(line.0)
+        text.push("\n")
+        let n = best_line(line.1, query, mut w).words
+        if n > 0 && n >= words { words = n; when = "2026-12-01T00:${10 + i}:00Z" }
+    }
+    // The last line can be half written.
+    if t.pick(2) == 0 { text.push("{\"type\":\"message\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"safety lo") }
+    std.sys.Fs.make_dir_all("/s/--w-a--")?
+    std.sys.Fs.write("/s/--w-a--/one.jsonl", std.bytes.of_str(text))?
+    let q = SessionQuery { text: "safety lock", folders: [], since: -1, limit: 5, until: std.u64.MAX, own_file: "", own_id: "" }
+    let got = search_sessions("/s", q)
+    if !got.ok || got.searched != 1 || got.unreadable_messages != 0 { return false }
+    if words == 0 { return got.matches.is_empty() && got.total == .Some(0) }
+    got.total == .Some(1) && got.matches[0].words == words && got.matches[0].time == when && got.matches[0].folder == "/w/a"
+}
+
+test "a session search finds the best and newest spoken line, and nothing from tools" {
+    verify.property(name: "session_agrees", seed: 11, trials: 200) { mut t =>
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } { session_agrees(mut t) ?? false }
+    }
+}
+
+test "a missing session folder is a failure and not zero matches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let got = search_sessions("/none", SessionQuery { text: "lock", folders: [], since: 0, limit: 5, until: std.u64.MAX, own_file: "", own_id: "" })
+        assert !got.ok && got.total is .None && got.error is .Some(_)
+    }
+}
+
+test "a project name fits its folders, copies and worktrees" {
+    for yes in ["/u/Dev/web-shop", "/u/Dev/web-shop/src", "/u/web-shop-v3", "/u/.pi/agent/cache/other-tool/worktrees/web-shop-0a1b/2c"] { assert folder_fits(yes, ["web-shop"]) }
+    for no in ["/u/Dev/pi", "/u/my-web-shop", "/u/web-shopy"] { assert !folder_fits(no, ["web-shop"]) }
+    assert !folder_fits("/u/.pi/agent/cache/other-tool/worktrees/note-app-0a/1", ["other-tool"])
+}
+
+test "repositories come from GitHub sources only, each once, and a query holds no qualifier" {
+    let got = github_repos(["https://github.com/a/b", "https://github.com/A/B/issues/3", "git@github.com:c/d.git", "/archive/x.md", "https://example.com/e/f", "https://github.com/-x/y", "https://github.com/a"])
+    assert got == ["a/b", "c/d"]
+    assert github_words("repo:x/y \"lock file\" -label:bug tool_call OR --web") == ["repo", "x/y", "lock", "file", "label", "bug", "tool_call", "web"]
+    assert github_words("how to") == ["how", "to"]
+}
+
+test "a question is searched by its key words, and names keep all their parts" {
+    assert query_words("Where is the retry policy of a client?") == query_words("retry policy client")
+    assert query_words("src/how/to.md do-not-track") != query_words("src md track")
+    assert query_words("src/how/to.md").len() == 4
+    assert query_words("how to").len() == 2
+}
+
+test "an unknown command that looks like a search names find" {
+    for word in ["serch", "recall", "searh", "Search", "lookup", "qurey", "find-notes", "search_wiki", "recal", "seek"] { assert nearest_command(word) == "find" }
+    for pair in [("rejct", "reject"), ("chek", "check"), ("wirte", "write"), ("creat", "new"), ("edt", "write")] { assert nearest_command(pair.0) == pair.1 }
+}

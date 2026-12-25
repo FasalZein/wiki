@@ -1,0 +1,114 @@
+namespace wiki
+
+const ODD_PIECES: [str; 16] = ["a", "Zürich", "\"", "'", ": ", "# ", "\\", "---", "[x]", "{", "é", "- ", "\t", "%", "|", "京都"]
+
+fn odd_line(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.uint_span(1, most) { out.push(ODD_PIECES[t.pick(ODD_PIECES.len())]) }
+    out
+}
+
+fn odd_lines(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.uint_span(0, 4) { out.push(odd_line(mut t, 4)); out.push("\n") }
+    out
+}
+
+test "a list counts as the program's own only while nobody changed a byte" {
+    verify.property(name: "list_seal", seed: 21, trials: 500) { mut t =>
+        let text = "# ${odd_line(mut t, 4)}\n${odd_lines(mut t)}"
+        let made = with_seal(text)
+        let at = made.floor_char_boundary(t.pick(made.len()))
+        let other = "${made[0..at]}${if t.pick(2) == 0 { "x" } else { "\n" }}${made[at..]}"
+        // A text without the last line is a hand-written one, whatever it says.
+        is_ours(made) && !is_ours(other) && !is_ours(text)
+    }
+}
+
+/// Approves a page for the owner, changes it at one place, and looks what the approval is worth.
+fn approval_holds(mut t: std.Tape) -> bool fails { Problem } {
+    let text = "---\ntitle: T\nextra: ${some_words(mut t, 2).trim()}x\n---\n${odd_lines(mut t)}end\n"
+    let entry = "{ by: \"human:owner\", at: \"2026-12-25T00:00:00Z\", text: \"${seal_of(text)}\" }"
+    let approved = set_header(text, "verified", entry)?
+    let page = read_page(approved)?
+    if page.trust != OWNER || !page.outdated.is_empty() { return false }
+    // A second entry of a machine changes nothing about the text that the owner approved.
+    let both = set_header(text, "verified", "[$entry, { by: \"agent/x\", at: \"2027-01-01T00:00:00Z\" }]")?
+    if read_page(both)?.trust != OWNER { return false }
+    let edited = if t.pick(2) == 0 { approved.replace("end\n", "end.\n") } else { set_header(approved, "title", "Other")? }
+    let after = read_page(edited)?
+    after.trust == CHANGED && after.owned && after.outdated == "human:owner"
+}
+
+test "an approval counts for the approved text only, and the page stays the owner's" {
+    verify.property(name: "approval_seal", seed: 22, trials: 500) { mut t => approval_holds(mut t) ?? false }
+}
+
+test "a merge that Git left open is found, and its single lines are not" {
+    verify.property(name: "merge_marks", seed: 23, trials: 500) { mut t =>
+        let before = odd_lines(mut t)
+        let mine = odd_lines(mut t)
+        let theirs = odd_lines(mut t)
+        let open = "$before<<<<<<< HEAD\n$mine=======\n$theirs>>>>>>> branch\n"
+        let line = before.lines().len() + 1
+        merge_mark(open) == .Some(line) && merge_mark("$before$mine=======\n$theirs>>>>>>> x\n") is .None &&
+            merge_mark("$before<<<<<<< x\n$mine>>>>>>> x\n") is .None && merge_mark("$before$mine") is .None
+    }
+}
+
+test "a file name from a title is plain or empty" {
+    verify.property(name: "name_for", seed: 24, trials: 1000) { mut t =>
+        let name = name_for(odd_line(mut t, 6))
+        name.is_empty() || safe_name(name)
+    }
+}
+
+test "titles become readable file names" {
+    assert name_for("How we ship: the 2nd way!") == "how-we-ship-the-2nd-way"
+    assert name_for("Käse in Zürich & Żabka's façade") == "kaese-in-zuerich-zabkas-facade"
+    assert name_for("Index") == "index-page"
+    assert name_for("京都") == ""
+}
+
+/// A page from any title, sentence, source and text passes the strict rules and says what it was given.
+fn new_page_reads_back(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Failure, std.sys.IoError, Problem } {
+    let n = NewPage { title: "a${odd_line(mut t, 4)}", name: "x", about: "b${odd_line(mut t, 4)}", sources: ["https://example.com/${odd_line(mut t, 2)}"], body: odd_lines(mut t), author: "person:me ${odd_line(mut t, 2)}" }
+    let (path, text) = draft_page(Place { root: "/vault", index: "/x" }, n, "2026-12-25T00:00:00Z")?
+    let page = read_page(text)?
+    let shape = outline(page.body)
+    for p in check_page(path, path, page, shape, true) { if !(p.rule == "link.bad" || p.rule == "link.wikilink") { return false } }
+    page.title == n.title.trim() && page.description == n.about.trim() && page.sources[0] == n.sources[0].trim() && page.body.starts_with(n.body) && path == "topics/x.md"
+}
+
+test "a new page holds any title and text safely" {
+    verify.property(name: "new_page", seed: 25, trials: 500) { mut t =>
+        provide { std.sys.MemFs } { new_page_reads_back(mut t) ?? false }
+    }
+}
+
+test "the settings are strict without a file, and a slip is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        assert read_settings("/v")?.strict
+        for given in [("rules: simple", "simple"), ("# x\nrules: strict\n", "strict"), ("rules: loose", "settings"), ("rule: simple", "settings"), ("rules: simple\nmore: 1", "settings"), ("", "settings")] {
+            std.sys.Fs.write("/v/wiki.yaml", std.bytes.of_str(given.0))?
+            let got = try { if read_settings("/v")?.strict { "strict" } else { "simple" } } catch { Failure { code, .. } => code.clone(), _ => ? }
+            assert got == given.1
+        }
+    }
+}
+
+/// Sends a page through the inbox. The body arrives unchanged, and the approval counts for the text that is live.
+fn accepted_whole(mut t: std.Tape) -> bool fails { Problem } {
+    let text = if t.pick(2) == 0 { valid_page(mut t) } else { "x${odd_lines(mut t)}" }
+    let waits = put_header(text, "suggested", "{ to: \"a.md\", base: \"none\", at: \"2026-12-25T00:00:00Z\" }")?
+    let draft = read_page(waits)?
+    let plain = accepted_text(waits, draft, Approval {}, "2026-12-25T00:00:00Z")?
+    let owned = accepted_text(waits, draft, Approval { owner: true }, "2026-12-25T00:00:00Z")?
+    let live = read_any(owned, false)?
+    plain == text && live.trust == OWNER && live.body == read_any(text, false)?.body && read_any("$owned.", false)?.trust == CHANGED
+}
+
+test "accept keeps the text, and ties the approval to it" {
+    verify.property(name: "accepted_whole", seed: 26, trials: 500) { mut t => accepted_whole(mut t) ?? false }
+}

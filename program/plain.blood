@@ -1,0 +1,81 @@
+namespace wiki
+
+// What people read in a terminal. Programs get the same facts as JSON.
+
+fn joined(parts: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for p in parts { if !p.is_empty() { out.push(p.clone()) } }
+    std.text.join(out, ", ")
+}
+
+fn count_of(n: u64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+
+/// One line for each problem, errors first.
+pub fn plain_problems(all: Vec<Problem>) -> str {
+    let out = ""
+    for level in ["error", "warning"] {
+        for p in all { if p.level == level { out.push("${if level == "error" { "Error" } else { "Warning" }}: ${if p.path.is_empty() { "" } else { "${p.path}: " }}${p.message}\n") } }
+    }
+    out
+}
+
+pub fn plain_found(f: Found) -> str {
+    let out = ""
+    for m in f.matches {
+        out.push("${m.title}  (${m.path})\n")
+        let state = joined([m.kind.clone(), m.status.clone(), m.trust.clone(), std.text.join(m.notes, ", ")])
+        out.push("    $state\n")
+        if !m.excerpt.is_empty() { out.push("    ${m.excerpt}\n") }
+        out.push("\n")
+    }
+    if f.total == 0 { out.push("No page has these words.\n") }
+    else if f.total > f.matches.len() { out.push("${f.matches.len()} of ${f.total} pages shown. --limit shows more.\n") }
+    let l = f.left_out
+    if l.deprecated + l.inbox + l.archive > 0 { out.push("Left out: ${l.deprecated} replaced (--deprecated), ${l.inbox} suggested (--inbox), ${l.archive} archived (--archive).\n") }
+    "$out${plain_problems(f.omitted)}"
+}
+
+pub fn plain_outside(name: str, ok: bool, error: str, lines: Vec<str>) -> str {
+    "\n$name, not checked by anybody:\n${if ok { "" } else { "Failed: $error\n" }}${std.text.join(lines, "")}"
+}
+
+pub fn plain_shown(s: Shown) -> str {
+    let out = "${s.path}\n${joined([s.kind.clone(), s.status.clone(), s.trust.clone(), std.text.join(s.notes, ", ")])}\n"
+    if s.age_days is .Some(n) { out.push("Checked or written ${if n <= 0 { "today" } else { "${count_of(n.to_u64(), "day")} ago" }}\n") }
+    if !s.superseded_by.is_empty() { out.push("Replaced by ${s.superseded_by}\n") }
+    for l in s.backlinks { out.push("Linked from ${l.path}\n") }
+    "${out}Digest ${s.digest}\n\n${s.markdown}${if s.markdown.ends_with("\n") { "" } else { "\n" }}"
+}
+
+pub fn plain_written(w: Written) -> str {
+    let what = if !w.changed { "No change in" } else if w.path.starts_with("inbox/") { "Waits as" } else { "Stored" }
+    "$what ${w.path}${if w.status == "draft" { " (draft)" } else { "" }}\n${plain_problems(w.warnings)}"
+}
+
+pub fn plain_check(r: CheckReport) -> str {
+    let out = plain_problems(r.problems)
+    for s in r.skipped { out.push("Not looked at: $s\n") }
+    "$out${count_of(r.pages, "page")}, ${count_of(r.errors, "error")}, ${count_of(r.warnings, "warning")}\n"
+}
+
+pub fn plain_inbox(all: Vec<Suggestion>) -> str {
+    let out = if all.is_empty() { "Nothing waits.\n" } else { "" }
+    for s in all {
+        out.push("${s.title}  (${s.path})\n    for ${s.target}, ${joined([s.kind.clone(), s.change.clone(), if s.needs_owner { "needs the owner" } else { "" }, s.problem.clone()])}\n    Digest ${s.digest}\n\n")
+    }
+    out
+}
+
+pub fn plain_cleaned(c: Cleaned) -> str {
+    let out = if c.moves.is_empty() { "Nothing to move.\n" } else { "" }
+    for m in c.moves {
+        let state = if m.moved { "Moved" } else if m.blocked.is_empty() { "Would move" } else { "Stays" }
+        out.push("$state: ${m.path} to ${m.to}. ${m.reason}${if m.blocked.is_empty() { "" } else { ". ${m.blocked}" }}\n")
+    }
+    if !c.applied && !c.moves.is_empty() { out.push("Nothing was changed. --apply moves them.\n") }
+    "$out${plain_problems(c.warnings)}"
+}
+
+pub fn plain_started(s: Started) -> str {
+    "${s.vault} is a wiki now, with the ${s.rules} rules.\n${plain_problems(s.warnings)}\nTell your shell where it is. Put this line into ~/.zshrc or ~/.bashrc, and open a new terminal:\n\n    ${s.export}\n\nThen make a page:\n\n    wiki new \"My first page\" --about \"What it tells\" --text \"The text\"\n"
+}

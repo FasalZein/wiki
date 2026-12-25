@@ -1,0 +1,676 @@
+namespace wiki
+
+/// A refusal. `problems` lists the broken rules when a page was refused.
+pub struct Failure { code: str, message: str, problems: Vec<Problem> }
+
+pub fn refuse(code: str, message: str) -> Failure { Failure { code: code.clone(), message: message.clone(), problems: [] } }
+
+/// Where one run works: the vault, the index file outside it, and whether the strict rules hold. `by` names
+/// who asked, for the Git history.
+pub struct Place { root: str, index: str, by: str = "", strict: bool = true }
+
+/// What a write did. `warnings` are problems that do not stop a write, such as a link to a page that
+/// comes later. `generated` lists the generated files that were written again.
+@derive(std.Json)
+pub struct Written { path: str, from: str = "", digest: str, changed: bool, trust: str = "", status: str = "", warnings: Vec<Problem>, generated: Vec<str> }
+
+pub const WAIT_S: i64 = 30
+
+/// Takes one of the two locks of the vault. `write.lock` covers every change to the files, and `git.lock`
+/// every commit. No process ever waits for one of them while it holds the other, so they cannot block each
+/// other. It waits at most `seconds` and then fails with `TimedOut`. The system frees the lock when the
+/// descriptor closes, also when the process is killed, so there is no old lock file to clean up.
+fn take_lock(root: str, name: str, seconds: i64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let file = "${own_folder(root, ".wiki/locks")?}/$name"
+    let fd = std.sys.Fs.open(file, .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let limit = std.sys.Clock.now() + seconds.to_u64() * 1_000_000_000
+    let start = std.sys.Clock.now()
+    while true {
+        match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+            .Ok(_) => break,
+            .Err(e) => if !(e.kind is .WouldBlock) { fail std.sys.IoError { path: file.clone(), kind: e.kind } },
+        }
+        if std.sys.Clock.now() >= limit { fail std.sys.IoError { path: file.clone(), kind: .TimedOut } }
+        // Who waits longer looks more often, so a newcomer seldom overtakes and nobody waits until the limit.
+        let waited = std.sys.Clock.now() - start
+        std.sys.Clock.sleep(std.time.nanos(if waited < 1_000_000_000 { 20_000_000 } else if waited < 4_000_000_000 { 5_000_000 } else { 1_000_000 }))
+    }
+    fd
+}
+
+/// The name on the disk that differs from `path` only in its spelling; empty when there is none. A Mac opens
+/// `Inbox/a.md` also as `inbox/a.md`, but Git and the walk of the vault see another path.
+pub fn other_spelling(root: str, path: str) -> str needs { std.sys.Fs } {
+    let dir = ""
+    for part in path.split("/") {
+        let at = if dir.is_empty() { part.clone() } else { "$dir/$part" }
+        if inspect(root, at) is .Missing { return "" }
+        let exact = false
+        let near = ""
+        for e in (try std.sys.Fs.list(if dir.is_empty() { root.clone() } else { "$root/$dir" })).ok() ?? [] {
+            if e.name == part { exact = true }
+            else if std.text.lower(e.name) == std.text.lower(part) { near = e.name.clone() }
+        }
+        // Without a near name only the bytes of an accent differ, and Git makes these the same itself.
+        if !exact && !near.is_empty() { return if dir.is_empty() { near } else { "$dir/$near" } }
+        dir = at
+    }
+    ""
+}
+
+fn same_spelling(root: str, path: str) needs { std.sys.Fs } fails { Failure } {
+    let other = other_spelling(root, path)
+    if !other.is_empty() { fail refuse("path", "The folder has \"$other\" and not that part of \"$path\". This computer takes both for one, but Git does not. Use the same capital and small letters, or rename it") }
+}
+
+/// The text of a page, or `.None` when there is none. A path through a symbolic link is refused.
+fn current(root: str, path: str) -> Option<str> needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    same_spelling(root, path)?
+    match inspect(root, path) {
+        .Missing => .None,
+        .File => {
+            match (try std.text.from_utf8(std.sys.Fs.read("$root/$path")?)) {
+                .Ok(s) => .Some(s.clone()),
+                .Err(_) => fail refuse("damaged", "Page is not valid UTF-8: $path"),
+            }
+        }
+        _ => fail refuse("path", "Not a regular file, or behind a symbolic link: $path"),
+    }
+}
+
+/// Puts the whole new text in place in one step: readers and a crash see the old page or the new one.
+fn save(root: str, path: str, text: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    same_spelling(root, path)?
+    let dir = (try std.path.parent(path)).ok() ?? ""
+    if !dir.is_empty() {
+        let there = inspect(root, dir)
+        if !(there is .Missing || there is .Dir) { fail refuse("path", "Not a regular folder: $dir") }
+        std.sys.Fs.make_dir_all("$root/$dir")?
+    }
+    std.sys.Fs.write_durable("$root/$path", std.bytes.of_str(text), .Stable)?
+}
+
+/// Moves a page to a new name without a change to its text. The new name must be free.
+fn move_page(root: str, from: str, to: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    same_spelling(root, to)?
+    if !(inspect(root, to) is .Missing) { fail refuse("conflict", "There is already a file at $to") }
+    let dir = std.path.parent(to) ?? ""
+    let there = inspect(root, dir)
+    if !(there is .Missing || there is .Dir) { fail refuse("path", "Not a regular folder: $dir") }
+    std.sys.Fs.make_dir_all("$root/$dir")?
+    std.sys.Fs.rename("$root/$from", "$root/$to")?
+}
+
+/// What followed a stored change: the generated files that were written again, and what did not work.
+pub struct After { generated: Vec<str>, warnings: Vec<Problem> }
+
+fn After.new() -> After { After { generated: [], warnings: [] } }
+
+/// Keeps a copy of a text that is about to go when Git does not have it. `why` says so, and is empty when Git
+/// has it. It runs before the new text is stored, so a failure stops the change and nothing is lost.
+fn rescue(root: str, path: str, text: str, why: str) -> Vec<Problem> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if why.is_empty() { return [] }
+    let copy = ".wiki/kept/${digest(std.bytes.of_str(text))[7..39]}.md"
+    let _ = own_folder(root, ".wiki/kept")?
+    std.sys.Fs.write_durable("$root/$copy", std.bytes.of_str(text), .Stable)?
+    [warning(path, "git.old_text", "Git does not have the old text of $path. A copy is in $copy. $why")]
+}
+
+/// Brings the index and the generated files up to date after a change. The caller holds the vault lock.
+fn refresh(p: Place, mut out: After) needs { std.sys.Fs } fails { std.sys.IoError, BadIndex } {
+    let synced = sync(p.root, p.index, false)?
+    for f in handmade_files(p.root, synced.dirs, synced.index.docs) { out.warnings.push(warning(f, "index.handmade", HANDMADE)) }
+    out.generated = regenerate(p.root, synced.dirs, synced.index.docs)?
+}
+
+/// The steps under the vault lock after a change is stored. The change is live whatever happens here, so
+/// a failure is a warning. An error would make the caller repeat a change that is there.
+fn settle(p: Place, t: Ticket, mut out: After) needs { std.sys.Fs } {
+    let behind = try { refresh(p, mut out)?; "" } catch {
+        std.sys.IoError { path, kind } => "$kind: $path"
+        BadIndex { .. } => "the new index did not open"
+    }
+    if !behind.is_empty() { out.warnings.push(warning("", "index.behind", "The change is stored, but the search index or the generated lists are behind ($behind). Run \"index\"")) }
+    ready(p.root, t)
+}
+
+/// Commits the change, after the vault lock is free again.
+fn finish(p: Place, t: Ticket, mut out: After) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let why = commit_ticket(p.root, t)
+    if !why.is_empty() { out.warnings.push(warning("", "git.commit", "The change is stored, but not committed. $why")) }
+}
+
+/// Who a change is from: the given name, else the author in the header of the page.
+fn author(p: Place, page: Page) -> str { if p.by.is_empty() { page.generated.by.clone() } else { p.by.clone() } }
+
+/// Pages that only the owner approves under the strict rules: decisions and personal pages, unless they are drafts.
+pub fn needs_owner(strict: bool, path: str, page: Page) -> bool {
+    strict && page.status != "draft" && (page.kind == "Decision" || path.starts_with("personal/"))
+}
+
+/// Checks a page before it is stored: format and secrets stop it, dead links are warnings.
+fn admit(p: Place, at: str, text: str) -> (Page, Vec<Problem>) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    if !find_secrets(at).is_empty() { fail refuse("secret", "The path looks like it holds a secret, and Git would keep it for good") }
+    let secrets = check_secrets(at, text)
+    if !secrets.is_empty() { fail Failure { code: "secret", message: "The text looks like it holds a secret. Write the name of the secret, not its value", problems: secrets } }
+    let page = read_any(text, p.strict) catch { e => fail Failure { code: "invalid", message: e.message.clone(), problems: [] } }
+    let shape = outline(page.body)
+    let bad: Vec<Problem> = []
+    let light: Vec<Problem> = []
+    for x in check_page(at, at, page, shape, p.strict) { if x.level == "error" { bad.push(x.clone()) } else { light.push(x.clone()) } }
+    for x in check_merge(at, text) { bad.push(x.clone()) }
+    if !bad.is_empty() { fail Failure { code: "invalid", message: "The page breaks the format", problems: bad } }
+    let history = History.new()
+    let soft = check_targets(p.root, at, at, page, shape, p.strict, mut history)
+    for x in mut soft { x.level = "warning" }
+    for x in light { soft.push(x.clone()) }
+    for x in advise(at, page) { soft.push(x.clone()) }
+    (page, soft)
+}
+
+/// The text at `path` is not the one that the caller read. The answer does not give the new digest, because
+/// a caller could then replace a text that it never saw.
+fn conflict(path: str, now: Option<str>, expect: str) -> Failure {
+    if now is .None { return refuse("conflict", "$path does not exist") }
+    if expect.is_empty() { return refuse("conflict", "There is already a page at $path. Read it with \"show\", change that text, and repeat with --expect and the digest that \"show\" gave") }
+    refuse("conflict", "$path has other text now than the one with the digest in --expect. Read it again with \"show\" and repeat your change on the new text")
+}
+
+/// True when only the owner replaces this text. A damaged header or an open merge can hide an approval, so
+/// such a text counts as the owner's when it could hold one.
+fn is_owners(strict: bool, path: str, text: str) -> bool {
+    let named = std.text.lower(text).contains("human")
+    match (try read_any(text, strict)) {
+        .Ok(was) => was.owned || needs_owner(strict, path, was) || (named && merge_mark(text) is .Some(_)),
+        .Err(_) => named || !(split_note(text) is .None) || (strict && path.starts_with("personal/")),
+    }
+}
+
+/// Refuses to replace a page that the owner approved, or that only the owner approves.
+fn may_replace(p: Place, path: str, before: str) fails { Failure } {
+    if is_owners(p.strict, path, before) { fail refuse("owner", "Only the owner changes this page, or its header is damaged and can hide an approval. Use \"suggest\" for the new text") }
+}
+
+/// Creates a page, or replaces the page whose digest is `expect`. An empty `expect` asks for a new page.
+pub fn write_page(p: Place, path: str, text: str, expect: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let (page, warnings) = admit(p, path, text)?
+    if page.owned || page.data.get_view("suggested") is .Some(_) {
+        fail refuse("owner", "Only \"accept --owner\" writes a human: entry. Remove it, or use \"suggest\"")
+    }
+    if needs_owner(p.strict, path, page) { fail refuse("owner", "The owner approves decisions and personal pages. Use \"suggest\", or status draft") }
+    // The text that goes away is the one that the caller read, or the write is refused below. A write that will
+    // be refused must not commit anything either, so the question is asked before and again under the lock.
+    let kept = Kept.none()
+    if current(p.root, path)? is .Some(before) {
+        if before != text && digest(std.bytes.of_str(before)) == expect {
+            may_replace(p, path, before)?
+            kept = keep(p.root, [path.clone()], true)
+            kept.allow()?
+        }
+    }
+    let after = After.new()
+    let (t, out) = store_page(p, path, text, expect, page, kept, mut after)?
+    finish(p, t, mut after)
+    for x in after.warnings { warnings.push(x.clone()) }
+    out.warnings = warnings
+    out.generated = after.generated.clone()
+    out
+}
+
+fn store_page(p: Place, path: str, text: str, expect: str, page: Page, kept: Kept, mut after: After) -> (Ticket, Written)
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let sum = digest(std.bytes.of_str(text))
+    let out = Written { path: path.clone(), digest: sum, changed: false, trust: page.trust.clone(), status: page.status.clone(), warnings: [], generated: [] }
+    let lock = take_lock(p.root, "write.lock", WAIT_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let old = current(p.root, path)?
+    if old is .Some(before) {
+        // The same text again is no change, so a repeated call after a lost answer is safe.
+        if before == text {
+            let t = begin(p.root, "write $path", author(p, page), [path.clone()])
+            settle(p, t, mut after)
+            return (t, out)
+        }
+        if digest(std.bytes.of_str(before)) != expect { fail conflict(path, old, expect) }
+        may_replace(p, path, before)?
+        if (try read_any(before, p.strict)) is .Ok(was) {
+            if was.body != page.body && was.verified == page.verified && page.trust != UNVERIFIED {
+                after.warnings.push(warning(path, "header.verified", "The text changed but \"verified\" did not. Remove it, or check the new text and set the new time"))
+            }
+        }
+        for x in rescue(p.root, path, before, kept.fault(path, expect))? { after.warnings.push(x.clone()) }
+    } else if !expect.is_empty() { fail conflict(path, .None, expect) }
+    let t = begin(p.root, "write $path", author(p, page), [path.clone()])
+    save(p.root, path, text)?
+    settle(p, t, mut after)
+    out.changed = true
+    (t, out)
+}
+
+// The life of a suggestion is its place in the vault:
+//   waiting: inbox/<date>-<slug>.md
+//   accepted: the page at `suggested.to`; the inbox file is gone
+//   rejected or expired: archive/inbox/<date>-<slug>.md
+// Every step happens in this file under the vault lock.
+
+/// Puts a page in the inbox. For a page that exists, `expect` is the digest of the text that the writer read.
+/// The suggestion keeps it, so `accept` refuses a change that was made on an older text.
+pub fn suggest(p: Place, path: str, text: str, expect: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let (page, warnings) = admit(p, path, text)?
+    if page.owned { fail refuse("owner", "Only \"accept --owner\" writes a human: entry. Remove \"verified\" from the header") }
+    let after = After.new()
+    let (t, out) = store_suggestion(p, path, text, expect, page, mut after)?
+    finish(p, t, mut after)
+    for x in after.warnings { warnings.push(x.clone()) }
+    out.warnings = warnings
+    out.generated = after.generated.clone()
+    out
+}
+
+fn store_suggestion(p: Place, path: str, text: str, expect: str, page: Page, mut after: After) -> (Ticket, Written)
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let lock = take_lock(p.root, "write.lock", WAIT_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let live = current(p.root, path)?
+    let base = match live { .Some(old) => digest(std.bytes.of_str(old)), .None => "none" }
+    if base != (if expect.is_empty() { "none" } else { expect.clone() }) { fail conflict(path, live, expect) }
+    let now = std.sys.Clock.wall().ns
+    let day = stamp_now(now)[0..10].clone()
+    let note = "{ to: ${std.json.encode(path)}, base: \"$base\", at: \"${stamp_now(now)}\" }"
+    let full = put_header(text, "suggested", note) catch { e => fail Failure { code: "invalid", message: e.message.clone(), problems: [] } }
+    let name = "inbox/$day-${slug_of(path)}"
+    let to = "$name.md"
+    let n: u64 = 1
+    while !(inspect(p.root, to) is .Missing) {
+        if (try read_page(current(p.root, to)? ?? "")) is .Ok(other) {
+            if other.suggested_to == path && same_page(other, page) { fail refuse("exists", "The same suggestion already waits at $to") }
+        }
+        n += 1
+        to = "$name-$n.md"
+    }
+    let t = begin(p.root, "suggest $path", author(p, page), [to.clone()])
+    save(p.root, to, full)?
+    settle(p, t, mut after)
+    (t, Written { path: to, digest: digest(std.bytes.of_str(full)), changed: true, trust: page.trust.clone(), status: page.status.clone(), warnings: [], generated: [] })
+}
+
+fn waiting(root: str, path: str) -> str needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if !(area_of(path) is .Inbox) { fail refuse("usage", "Expected a suggestion in inbox/, not $path") }
+    let .Some(text) = current(root, path)? else { fail refuse("not_found", "No suggestion at $path") }
+    text
+}
+
+/// True when only the owner accepts this page: decisions, personal pages, and every change to a page that
+/// is one of these or that the owner approved. `old` is the text that is live now.
+fn owner_decides(strict: bool, to: str, page: Page, old: Option<str>) -> bool {
+    if strict && (page.kind == "Decision" || to.starts_with("personal/")) { return true }
+    let .Some(text) = old else { return false }
+    is_owners(strict, to, text)
+}
+
+/// Who accepts a suggestion. `by` names an agent or a process, `owner` stands for the owner. `ran` says
+/// which steps of a runbook somebody ran.
+pub struct Approval { owner: bool = false, by: str = "", ran: str = "" }
+
+/// The text that goes live. A runbook is an unverified draft until `ran` names what was run, whatever the
+/// suggestion says about itself. A deprecated one keeps its header, because nobody will run it.
+fn accepted_text(text: str, draft: Page, a: Approval, stamp: str) -> str fails { Problem } {
+    let who = if a.owner { "human:owner" } else { a.by.clone() }
+    let run = draft.kind != "Runbook" || !a.ran.is_empty()
+    let out = drop_header(text, "suggested")?
+    // A check that the suggestion brings along counts only when it names this very text.
+    let own = read_any(out, false)?
+    let sealed = own.trust == MACHINE && !own.verified.text.is_empty()
+    if (who.is_empty() || !run) && !sealed && own.data.get_view("verified") is .Some(_) { out = drop_header(out, "verified")? }
+    let checked = !who.is_empty() || sealed
+    if !run && draft.status != "deprecated" {
+        if read_any(out, false)?.data.get_view("verified") is .Some(_) { out = drop_header(out, "verified")? }
+        if draft.status != "draft" { out = set_header(out, "status", "draft")? }
+    }
+    if run && draft.status == "draft" && checked { out = set_header(out, "status", "stable")? }
+    if run && !who.is_empty() {
+        let ran = if a.ran.is_empty() { "" } else { ", ran: ${std.json.encode(a.ran)}" }
+        // The digest ties the approval to this text. A later change by hand ends it.
+        // The digest is that of the page as it will be read, without this line.
+        out = put_header(out, "verified", "{ by: \"x\", at: \"$stamp\" }")?
+        out = put_header(out, "verified", "{ by: ${std.json.encode(who)}, at: \"$stamp\"$ran, text: \"${seal_of(out)}\" }")?
+    }
+    out
+}
+
+/// Makes a suggestion a live page. `expect` is the digest of the suggestion that the caller read.
+///
+/// First the page is written, then the inbox file goes. After a crash between the two, the same call
+/// finds its own text at the target and finishes.
+pub fn accept(p: Place, path: str, expect: str, a: Approval) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError } {
+    if is_human(a.by) { fail refuse("owner", "--by names an agent or a process. The owner uses --owner") }
+    if !a.ran.is_empty() && !a.owner && a.by.is_empty() { fail refuse("usage", "--ran needs --by NAME or --owner, to say who ran it") }
+    // Every check runs before anything goes into Git, and again under the lock. So a refused call changes nothing.
+    let ahead = plan_accept(p, path, expect, a, std.sys.Clock.wall().ns)?
+    let kept = keep(p.root, [path.clone(), ahead.to.clone()], true)
+    kept.allow()?
+    let after = After.new()
+    let (t, out) = store_accepted(p, path, expect, a, kept, mut after)?
+    finish(p, t, mut after)
+    for x in after.warnings { out.warnings.push(x.clone()) }
+    out.generated = after.generated.clone()
+    out
+}
+
+/// An accept that passed every check: where the page goes, its text, the page there now, and whether an
+/// earlier call that crashed has already put the text there.
+struct Accepting { to: str, full: str, page: Page, old: Option<str>, done: bool, warnings: Vec<Problem> }
+
+fn plan_accept(p: Place, path: str, expect: str, a: Approval, now: i64) -> Accepting needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let text = waiting(p.root, path)?
+    if digest(std.bytes.of_str(text)) != expect { fail conflict(path, .Some(text), expect) }
+    let draft = read_page(text) catch { e => fail refuse("invalid", e.message) }
+    let to = draft.suggested_to.clone()
+    if to.is_empty() { fail refuse("invalid", "The suggestion has no suggested.to") }
+    if !a.ran.is_empty() && draft.kind != "Runbook" { fail refuse("usage", "--ran is only for runbooks") }
+    // A human: entry in the inbox did not come from here, because `suggest` refuses it.
+    if draft.owned { fail refuse("owner", "The suggestion holds a human: entry. Only \"accept --owner\" writes one") }
+    let full = accepted_text(text, draft, a, stamp_now(now)) catch { e => fail refuse("invalid", e.message) }
+    let (page, warnings) = admit(p, to, full)?
+    let old = current(p.root, to)?
+    let done = false
+    if old is .Some(before) {
+        // This call again after a crash: the page is this very text, apart from the time of the approval.
+        if (try read_any(before, p.strict)) is .Ok(was) {
+            if (try accepted_text(text, draft, a, was.verified.at)) is .Ok(mine) { done = mine == before }
+        }
+        if done { full = before.clone() }
+        else if draft.suggested_base == "none" { fail refuse("conflict", "Somebody made a page at $to after this suggestion for a new page. Read both, and suggest the merged text") }
+        else if digest(std.bytes.of_str(before)) != draft.suggested_base { fail refuse("conflict", "$to changed after the text that this suggestion was made from. Read both, and suggest the merged text") }
+    } else if draft.suggested_base != "none" { fail conflict(to, .None, expect) }
+    if owner_decides(p.strict, to, page, old) && !a.owner { fail refuse("owner", "Only the owner accepts this page. The owner runs: accept $path --owner --expect $expect") }
+    if page.kind == "Runbook" && page.status == "draft" { warnings.push(warning(to, "runbook.not_run", "The runbook stays an unverified draft. Once somebody ran it, use --ran TEXT to name the steps")) }
+    Accepting { to, full, page, old, done, warnings }
+}
+
+fn store_accepted(p: Place, path: str, expect: str, a: Approval, kept: Kept, mut after: After) -> (Ticket, Written)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let lock = take_lock(p.root, "write.lock", WAIT_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let x = plan_accept(p, path, expect, a, std.sys.Clock.wall().ns)?
+    let to = x.to.clone()
+    let warnings = x.warnings.clone()
+    let t = begin(p.root, "accept $to", if a.owner { "owner" } else if a.by.is_empty() { author(p, x.page) } else { a.by.clone() }, [to.clone(), path.clone()])
+    if !x.done {
+        if x.old is .Some(before) { for l in rescue(p.root, to, before, kept.fault(to, digest(std.bytes.of_str(before))))? { warnings.push(l.clone()) } }
+        save(p.root, to, x.full)?
+    }
+    if (try std.sys.Fs.remove("${p.root}/$path")) is .Err(e) { warnings.push(warning(path, "inbox.left", "The page is live, but the suggestion could not be removed (${e.kind}). Accept it again")) }
+    settle(p, t, mut after)
+    (t, Written { path: to, from: path.clone(), digest: digest(std.bytes.of_str(x.full)), changed: !x.done, trust: x.page.trust.clone(), status: x.page.status.clone(), warnings, generated: [] })
+}
+
+/// One waiting suggestion. `change` is `new`, `replace`, or `outdated` when the live page changed after
+/// the suggestion, so that `accept` would refuse it.
+@derive(std.Json)
+pub struct Suggestion {
+    path: str,
+    target: str,
+    @std.Json(rename: "type") kind: str,
+    title: str,
+    status: str,
+    by: str,
+    age_days: Option<i64>,
+    digest: str,
+    needs_owner: bool,
+    change: str,
+    problem: str,
+}
+
+/// Every suggestion in the inbox, in path order. A file that cannot be read is listed with its problem.
+pub fn list_inbox(root: str, strict: bool, now: i64) -> Vec<Suggestion> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Suggestion> = []
+    for f in scan(root)?.pages {
+        if !(area_of(f.path) is .Inbox) { continue }
+        let one = Suggestion { path: f.path.clone(), target: "", kind: "", title: "", status: "", by: "", age_days: .None, digest: "", needs_owner: false, change: "", problem: "" }
+        let text = std.sys.Fs.read_text("$root/${f.path}") ?? ""
+        one.digest = digest(std.bytes.of_str(text))
+        match (try read_page(text)) {
+            .Err(e) => { one.problem = if text.is_empty() { "The file cannot be read" } else { e.message.clone() } }
+            .Ok(page) => {
+                one.target = page.suggested_to.clone()
+                one.kind = page.kind.clone()
+                one.title = page.title.clone()
+                one.status = page.status.clone()
+                one.by = page.generated.by.clone()
+                if time_of(page.suggested_at) is .Some(t) { one.age_days = .Some(days_since(t, now)) }
+                if one.target.is_empty() { one.problem = "suggested.to is missing" }
+                else if !path_fault(one.target).is_empty() { one.problem = path_fault(one.target) }
+                else {
+                    let live: Option<str> = .None
+                    if inspect(root, one.target) is .File { live = .Some(std.sys.Fs.read_text("$root/${one.target}") ?? "") }
+                    let base = match live { .Some(t) => digest(std.bytes.of_str(t)), .None => "none" }
+                    one.needs_owner = owner_decides(strict, one.target, page, live)
+                    one.change = if base != page.suggested_base { "outdated" } else if base == "none" { "new" } else { "replace" }
+                }
+            }
+        }
+        out.push(one)
+    }
+    out
+}
+
+fn free_name(root: str, name: str) -> str needs { std.sys.Fs } {
+    let to = "$name.md"
+    let n: u64 = 1
+    while !(inspect(root, to) is .Missing) { n += 1; to = "$name-$n.md" }
+    to
+}
+
+/// Moves a suggestion to the free name `to` and keeps the reason in its header. The caller holds the lock.
+fn retire(root: str, path: str, to: str, reason: str, now: i64) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let text = waiting(root, path)?
+    same_spelling(root, to)?
+    // The reason goes in first, and the move is one step, so a crash leaves a waiting suggestion.
+    let note = "{ at: \"${stamp_now(now)}\", reason: ${std.json.encode(reason)} }"
+    if (try set_header(text, "rejected", note)) is .Ok(marked) { save(root, path, marked)? }
+    move_page(root, path, to)?
+}
+
+pub fn reject(p: Place, path: str, reason: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let secrets = check_secrets(path, reason)
+    if !secrets.is_empty() { fail Failure { code: "secret", message: "The reason looks like it holds a secret", problems: secrets } }
+    let ahead = digest(std.bytes.of_str(waiting(p.root, path)?))
+    same_spelling(p.root, "archive/inbox/${slug_of(path)}.md")?
+    let kept = keep(p.root, [path.clone()], true)
+    kept.allow()?
+    let after = After.new()
+    let (t, to) = store_rejected(p, path, reason, ahead, kept, mut after)?
+    finish(p, t, mut after)
+    let sum = text_sum(p.root, to)
+    Written { path: to, from: path.clone(), digest: sum, changed: true, warnings: after.warnings.clone(), generated: after.generated }
+}
+
+fn store_rejected(p: Place, path: str, reason: str, seen: str, kept: Kept, mut after: After) -> (Ticket, str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let lock = take_lock(p.root, "write.lock", WAIT_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let text = waiting(p.root, path)?
+    if digest(std.bytes.of_str(text)) != seen { fail conflict(path, .Some(text), seen) }
+    let to = free_name(p.root, "archive/inbox/${slug_of(path)}")
+    let t = begin(p.root, "reject $path", p.by, [path.clone(), to.clone()])
+    retire(p.root, path, to, reason, std.sys.Clock.wall().ns)?
+    settle(p, t, mut after)
+    (t, to)
+}
+
+/// One page that `clean` would move. `blocked` says why it stays, and is empty when it can go.
+@derive(std.Json)
+pub struct Move { path: str, to: str, reason: str, blocked: str = "", moved: bool = false }
+
+@derive(std.Json)
+pub struct Cleaned { applied: bool, moves: Vec<Move>, temporary: Vec<str>, generated: Vec<str>, warnings: Vec<Problem> }
+
+const KEEP_NS: i64 = 30 * 86_400 * 1_000_000_000
+
+/// Live and waiting pages whose links nobody can know.
+fn unreadable_pages(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let found = scan(root)?
+    for q in found.problems { if !q.path.starts_with("archive/") && q.rule == "path.unreadable" { out.push(q.path.clone()) } }
+    for f in found.pages {
+        if area_of(f.path) is .Archive { continue }
+        let text = std.sys.Fs.read_text("$root/${f.path}") ?? ""
+        // A note without any header is read like a page: its links are known.
+        if !((try read_any(text, false)) is .Ok(_)) { out.push(f.path.clone()) }
+    }
+    for f in found.lists { if !f.starts_with("archive/") && text_sum(root, f).is_empty() { out.push(f.clone()) } }
+    out
+}
+
+/// The lists outside the archive that a person wrote, each with the pages it links to. The search index
+/// does not know them.
+fn handmade_links(root: str) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<str>)> = []
+    for f in scan(root)?.lists {
+        if f.starts_with("archive/") || !is_handmade(root, f) { continue }
+        let to: Vec<str> = []
+        for url in outline(std.text.from_utf8_lossy((try std.sys.Fs.read("$root/$f")).ok() ?? [])).links {
+            if read_link(f, url) is .Local(path) { to.push(path.clone()) }
+        }
+        out.push((f.clone(), to))
+    }
+    out
+}
+
+/// The live pages with `[[links]]`, each with the names in them in small letters. Only the simple rules allow them.
+fn wiki_links(root: str) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<str>)> = []
+    for f in scan(root)?.pages {
+        if area_of(f.path) is .Archive { continue }
+        let text = std.text.from_utf8_lossy((try std.sys.Fs.read("$root/${f.path}")).ok() ?? [])
+        if !text.contains("[[") { continue }
+        let to: Vec<str> = []
+        for l in outline(text).wikilinks {
+            // [[Name#Heading|Shown text]]
+            let name = l[2..l.len() - 2].clone()
+            for stop in ["|", "#"] { if (try name.find(stop)).ok() is .Some(at) { name = name[0..at].clone() } }
+            name = name.trim()
+            to.push(std.text.lower(if name.ends_with(".md") { name[0..name.len() - 3].clone() } else { name }))
+        }
+        out.push((f.path.clone(), to))
+    }
+    out
+}
+
+/// Lists replaced pages and suggestions older than 30 days, and moves them to the archive with `apply`.
+/// A page that live pages or hand-written lists still link to stays, because the move would break those
+/// links. While any live page cannot be read, nobody knows its links, so nothing moves. It also removes the unfinished files of killed writers: under the lock no other writer can own one.
+pub fn clean(p: Place, apply: bool) -> Cleaned
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError, BadIndex } {
+    let out = Cleaned { applied: apply, moves: plan_moves(p, std.sys.Clock.wall().ns)?, temporary: scan(p.root)?.temporary, generated: [], warnings: [] }
+    if !apply { return out }
+    let going: Vec<str> = []
+    for m in out.moves { if m.blocked.is_empty() { going.push(m.path.clone()) } }
+    let kept = keep(p.root, going, false)
+    let after = After.new()
+    let t = store_cleaned(p, kept, mut out, mut after)?
+    finish(p, t, mut after)
+    out.generated = after.generated.clone()
+    for a in after.warnings { out.warnings.push(a.clone()) }
+    out
+}
+
+/// What `clean` would move now, and what holds a page back.
+fn plan_moves(p: Place, now: i64) -> Vec<Move> needs { std.sys.Fs } fails { Failure, std.sys.IoError, BadIndex } {
+    let x = sync(p.root, p.index, false)?.index
+    let moves: Vec<Move> = []
+    let lists = handmade_links(p.root)?
+    let named = if p.strict { [] } else { wiki_links(p.root)? }
+    for d in x.docs {
+        let area = area_of(d.path)
+        if area is .Archive { continue }
+        if area is .Inbox {
+            let page = (try read_page(current(p.root, d.path)? ?? "")).ok()
+            let since: i64 = now
+            if page is .Some(g) { since = time_of(g.suggested_at) ?? now }
+            if since < now - KEEP_NS {
+                moves.push(Move { path: d.path.clone(), to: "archive/inbox/${slug_of(d.path)}.md", reason: "Waited more than 30 days" })
+            }
+            continue
+        }
+        if d.status != "deprecated" || d.kind == "Project" { continue }
+        let to = if area is .Project { "archive/${project_of(d.path)}/${slug_of(d.path)}.md" } else { "archive/${d.path}" }
+        let from: Vec<str> = []
+        for other in x.docs {
+            if other.path != d.path && !(area_of(other.path) is .Archive) && other.links.contains(d.path) { from.push(other.path.clone()) }
+        }
+        for l in lists { if l.1.contains(d.path) { from.push(l.0.clone()) } }
+        let whole = std.text.lower(d.path[0..d.path.len() - 3])
+        for l in named { if l.0 != d.path && !from.contains(l.0) && l.1.any({ name => whole == name || whole.ends_with("/$name") }) { from.push(l.0.clone()) } }
+        let blocked = if !from.is_empty() { "Linked from ${std.text.join(from, ", ")}" }
+            else if !(inspect(p.root, to) is .Missing) { "There is already a file at $to" } else { "" }
+        moves.push(Move { path: d.path.clone(), to, reason: "Deprecated", blocked })
+    }
+    let unknown = unreadable_pages(p.root)?
+    if !unknown.is_empty() { for m in mut moves { if m.blocked.is_empty() { m.blocked = "The links of these pages cannot be read: ${std.text.join(unknown, ", ")}" } } }
+    moves
+}
+
+fn store_cleaned(p: Place, kept: Kept, mut out: Cleaned, mut after: After) -> Ticket
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError, BadIndex } {
+    let lock = take_lock(p.root, "write.lock", WAIT_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let now = std.sys.Clock.wall().ns
+    out.moves = plan_moves(p, now)?
+    out.temporary = scan(p.root)?.temporary
+    let paths: Vec<str> = []
+    for m in mut out.moves {
+        if !m.blocked.is_empty() { continue }
+        let sum = text_sum(p.root, m.path)
+        // What joined the plan or changed since the texts were committed waits for the next run.
+        if (kept.texts.get_cloned(m.path) ?? "") != sum { m.blocked = "The page changed while clean ran. Run it again"; continue }
+        let secret = kept.secret(m.path)
+        if !secret.is_empty() { m.blocked = secret; continue }
+        if m.path.starts_with("inbox/") { m.to = free_name(p.root, "archive/inbox/${slug_of(m.path)}") }
+        paths.push(m.path.clone())
+        paths.push(m.to.clone())
+    }
+    let t = begin(p.root, "clean", p.by, paths)
+    for m in mut out.moves {
+        if !m.blocked.is_empty() { continue }
+        // One page that cannot move does not hide the moves that worked.
+        let why = try {
+            if m.path.starts_with("inbox/") { retire(p.root, m.path, m.to, "Expired after 30 days", now)? } else { move_page(p.root, m.path, m.to)? }
+            ""
+        } catch {
+            Failure { message, .. } => message.clone()
+            std.sys.IoError { path, kind } => "$kind: $path"
+        }
+        if !why.is_empty() { m.blocked = why; continue }
+        m.moved = true
+    }
+    for f in out.temporary {
+        if (try std.sys.Fs.remove("${p.root}/$f")) is .Err(e) { out.warnings.push(warning(f, "temporary.left", "${e.kind}")) }
+    }
+    settle(p, t, mut after)
+    t
+}
+
+/// Brings the index up to date and writes the generated files. Git does not keep them, but this also commits
+/// earlier changes that still wait, for example after a writer was killed.
+pub fn rebuild(p: Place) -> After needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, BadIndex } {
+    let out = After.new()
+    let t = store_lists(p, mut out)?
+    if has_git(p.root) { finish(p, t, mut out) }
+    out
+}
+
+fn store_lists(p: Place, mut out: After) -> Ticket needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, BadIndex } {
+    let lock = take_lock(p.root, "write.lock", WAIT_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let t = begin(p.root, "index", p.by, [])
+    refresh(p, mut out)?
+    ready(p.root, t)
+    t
+}

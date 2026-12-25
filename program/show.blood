@@ -1,0 +1,98 @@
+namespace wiki
+
+@derive(std.Json)
+pub struct Ref { path: str, title: str }
+
+/// A page with what a reader needs to judge it. `age_days` counts from the last check, or from the
+/// writing of a page that nobody checked; it is absent when the header gives no time.
+@derive(std.Json)
+pub struct Shown {
+    path: str,
+    digest: str,
+    @std.Json(rename: "type") kind: str,
+    title: str,
+    description: str,
+    status: str,
+    trust: str,
+    verified: Stamp,
+    generated: Stamp,
+    age_days: Option<i64>,
+    stale: bool,
+    stale_after: str,
+    superseded_by: str,
+    notes: Vec<str>,
+    applies_to: Vec<str>,
+    sources: Vec<str>,
+    links: Vec<Ref>,
+    backlinks: Vec<Ref>,
+    section: str,
+    markdown: str,
+}
+
+fn title_at(x: Index, path: str) -> str {
+    for d in x.docs { if d.path == path { return shown_title(d) } }
+    ""
+}
+
+/// Picks one section by its heading, without regard to case.
+fn pick_section(body: str, name: str) -> str fails { Failure } {
+    let shape = outline(body)
+    let found: Vec<u64> = []
+    let all: Vec<str> = []
+    let want = std.text.lower(name.trim())
+    for i in 0..shape.headings.len() {
+        if shape.headings[i].at == NESTED { continue }
+        all.push(shape.headings[i].text.clone())
+        if std.text.lower(shape.headings[i].text) == want { found.push(i) }
+    }
+    if all.is_empty() { fail refuse("not_found", "The page has no headings, so it has no section \"$name\"") }
+    if found.is_empty() { fail refuse("not_found", "No section \"$name\". Sections: ${std.text.join(all, "; ")}") }
+    if found.len() > 1 { fail refuse("usage", "More than one section \"$name\"") }
+    section_text(body, shape.headings, found[0])
+}
+
+pub const UNMERGED: str = "holds two versions that Git could not merge"
+
+pub fn show(root: str, x: Index, strict: bool, path: str, section: str) -> Shown needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let ok = path.ends_with(".md") && !path.contains("\\")
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." || skipped(part) { ok = false } }
+    if !ok { fail refuse("usage", "Expected the path of a page in the vault, such as topics/first-page.md") }
+    let .Some(text) = current(root, path)? else {
+        let near: Vec<str> = []
+        for d in x.docs { if slug_of(d.path) == slug_of(path) && near.len() < 5 { near.push(d.path.clone()) } }
+        fail refuse("not_found", "No page at $path${if near.is_empty() { "" } else { ". Same name: ${std.text.join(near, ", ")}" }}")
+    }
+    let now = std.sys.Clock.wall().ns
+    let out = Shown {
+        path: path.clone(), digest: digest(std.bytes.of_str(text)), kind: "", title: "", description: "", status: "", trust: UNVERIFIED,
+        verified: Stamp {}, generated: Stamp {}, age_days: .None, stale: false, stale_after: "", superseded_by: "", notes: [],
+        applies_to: [], sources: [], links: [], backlinks: [], section: section.clone(), markdown: "",
+    }
+    let body = text.clone()
+    if (try read_any(text, strict)) is .Ok(page) {
+        out.kind = page.kind.clone()
+        out.title = if page.title.is_empty() { slug_of(path) } else { page.title.clone() }
+        out.description = page.description.clone()
+        out.status = page.status.clone()
+        out.trust = page.trust.clone()
+        out.verified = page.verified.clone()
+        out.generated = page.generated.clone()
+        out.stale_after = page.stale_after.clone()
+        out.stale = is_stale(page.stale_after, now)
+        out.superseded_by = header_path(path, page.superseded_by)
+        out.applies_to = page.applies_to.clone()
+        out.sources = page.sources.clone()
+        let since = if page.verified.at.is_empty() { page.generated.at.clone() } else { page.verified.at.clone() }
+        if time_of(since) is .Some(t) { out.age_days = .Some(days_since(t, now)) }
+        body = page.body.clone()
+    } else { out.notes.push("The header cannot be read") }
+    if merge_mark(text) is .Some(_) { out.notes.push(UNMERGED.clone()) }
+    for d in x.docs {
+        if d.path == path {
+            for n in notes_on(d, now) { out.notes.push(n.clone()) }
+            for l in d.links { if l != path { out.links.push(Ref { path: l.clone(), title: title_at(x, l) }) } }
+        } else if d.links.contains(path) { out.backlinks.push(Ref { path: d.path.clone(), title: shown_title(d) }) }
+    }
+    out.markdown = if section.is_empty() { text } else { pick_section(body, section)? }
+    out
+}

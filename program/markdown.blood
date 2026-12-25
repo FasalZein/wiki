@@ -1,0 +1,113 @@
+namespace wiki
+
+/// A heading written by the author, not one inside a quote. `at` is the byte offset of its line in the
+/// body, or `NESTED` when the heading stands inside a list and so starts no section.
+pub struct Heading { level: u64, text: str, at: u64 }
+
+pub const NESTED: u64 = std.u64.MAX
+
+/// The parts of a Markdown body that the program needs. Code and raw HTML are left out. Links count also
+/// inside a quote, because a reader can follow them there; headings in a quote do not.
+pub struct Outline { headings: Vec<Heading>, links: Vec<str>, wikilinks: Vec<str> }
+
+fn push_wikilinks(text: str, mut out: Vec<str>) {
+    let at: u64 = 0
+    while (try text.find_from("[[", at)).ok() is .Some(from) {
+        let end = from + 2
+        while end < text.len() && text.byte(end) != ']' && text.byte(end) != '\n' { end += 1 }
+        if end > from + 2 && end + 1 < text.len() && text.byte(end) == ']' && text.byte(end + 1) == ']' {
+            out.push(text[from..end + 2].clone())
+            at = end + 2
+        } else { at = from + 1 }
+    }
+}
+
+/// True when the raw text has a `[[` without a backslash before it.
+fn has_open_brackets(raw: str) -> bool {
+    let at: u64 = 0
+    while (try raw.find_from("[[", at)).ok() is .Some(from) {
+        let slashes: u64 = 0
+        while slashes < from && raw.byte(from - 1 - slashes) == '\\' { slashes += 1 }
+        if slashes % 2 == 0 { return true }
+        at = from + 1
+    }
+    false
+}
+
+/// The start of the line at `at` when only blanks stand before it, else `NESTED`.
+fn line_start(body: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && body[i - 1] != '\n' && body[i - 1] != '\r' {
+        i -= 1
+        if body[i] != ' ' { return NESTED }
+    }
+    i
+}
+
+/// Parses the body as CommonMark.
+pub fn outline(body: str) -> Outline {
+    let out = Outline { headings: [], links: [], wikilinks: [] }
+    let quotes: u64 = 0
+    md.parse_events(body, .CommonMark) { batch, inlines =>
+        for i in 0..batch.events.len {
+            let level: u64 = 0
+            let raw: [u8] = []
+            match batch.events[i] {
+                .Quote { count } => { quotes += count; continue }
+                .EndQuote { count } => { quotes -= count; continue }
+                .Heading { level: l, text } => { level = l; raw = text.slice(batch.text) }
+                .Para { text, .. } => { raw = text.slice(batch.text) }
+                _ => continue,
+            }
+            let text = ""
+            let outside = ""
+            let depth: u64 = 0
+            let images: u64 = 0
+            inlines.parse(raw) { part =>
+                match part {
+                    .Text { text: t } => {
+                        let s = std.text.from_utf8_lossy(t)
+                        if images == 0 { text.push(s) }
+                        if depth == 0 { outside.push(s) }
+                    }
+                    .Code { text: t } => { text.push(std.text.from_utf8_lossy(t)); outside.push("\n") }
+                    .Html { .. } => { outside.push("\n") }
+                    .Autolink { text: t, kind, .. } => {
+                        let s = std.text.from_utf8_lossy(t)
+                        text.push(s)
+                        outside.push("\n")
+                        out.links.push(if kind is .Email { "mailto:$s" } else { s })
+                    }
+                    .Link { dest, .. } => {
+                        if depth == 0 { outside.push("\n") }
+                        depth += 1
+                        out.links.push(std.text.from_utf8_lossy(dest))
+                    }
+                    .Image { dest, .. } => {
+                        if depth == 0 { outside.push("\n") }
+                        depth += 1
+                        images += 1
+                        out.links.push(std.text.from_utf8_lossy(dest))
+                    }
+                    .EndLink => { depth -= 1 }
+                    .EndImage => { depth -= 1; images -= 1 }
+                    .Break { .. } => { text.push("\n"); outside.push("\n") }
+                    _ => {}
+                }
+            }
+            if outside.contains("[[") && has_open_brackets(std.text.from_utf8_lossy(raw)) { push_wikilinks(outside, mut out.wikilinks) }
+            if level > 0 && quotes == 0 { out.headings.push(Heading { level, text: text.trim(), at: line_start(body, batch.sources[i].start) }) }
+        }
+    }
+    out
+}
+
+/// The bytes of section `i`: from its heading to the next heading of the same or a higher level.
+pub fn section_text(body: str, headings: Vec<Heading>, i: u64) -> str {
+    let from = headings[i].at
+    if from == NESTED { return "" }
+    for k in i + 1..headings.len() {
+        if headings[k].at != NESTED && headings[k].level <= headings[i].level { return body[from..headings[k].at].clone() }
+    }
+    body[from..].clone()
+}

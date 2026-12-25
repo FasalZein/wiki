@@ -1,0 +1,415 @@
+namespace wiki
+
+const VOCAB: [str; 13] = ["locking", "worktree", "worktrees", "safety", "subagentStart", "Subagent", "lock", "über", "—", "index.md", "tool_call", "a", "класс"]
+const PATHS: [str; 9] = ["archive/a/one.md", "archive/a/specs/old.md", "inbox/2026-01-01-one.md", "personal/one.md", "projects/a/a.md", "projects/a/one.md", "projects/ab/one.md", "projects/b/one.md", "topics/one.md"]
+const KINDS: [str; 4] = ["Project", "Topic", "Decision", "Runbook"]
+const STATES: [str; 3] = ["draft", "stable", "deprecated"]
+
+fn some_words(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.uint_span(0, most) { out.push(VOCAB[t.pick(VOCAB.len())]); out.push(" ") }
+    out
+}
+
+/// A page, sometimes without a header, so that the plain-text path is covered too.
+fn some_page(mut t: std.Tape) -> str {
+    let body = "# ${some_words(mut t, 2)}\n\n## When to use\n\n${some_words(mut t, 8)}\n\n## Steps\n\n[x](${if t.pick(2) == 0 { "one.md" } else { "../b/one.md" }}) ${some_words(mut t, 8)}\n"
+    if t.pick(6) == 0 { return body }
+    "---\ntype: ${KINDS[t.pick(4)]}\ntitle: \"${some_words(mut t, 3)}\"\ndescription: \"${some_words(mut t, 3)}\"\ntags: [\"lock\"]\nstatus: ${STATES[t.pick(3)]}\napplies_to: [\"r:src/**\"]\nasked_as: [\"${some_words(mut t, 3)}\", 7, \"${some_words(mut t, 3)}\"]\nunknown: { a: [1, 2] }\n---\n$body"
+}
+
+fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.Fs.write("$root/$path", std.bytes.of_str(text))?
+}
+
+/// Runs random edits with syncs between them. After each sync the index file must be byte for byte
+/// the file that a first sync of the same vault writes, and the generated files must agree with both.
+fn edits_agree(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, BadIndex } {
+    let dir = std.r#test.TempDir.with_prefix("wiki")?
+    let base = dir.path().clone()
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = "$base/vault"
+    std.sys.Fs.make_dir_all("$root/projects")?
+    for round in 0..t.uint_span(1, 5) {
+        for _ in 0..t.uint_span(0, 5) {
+            let path = PATHS[t.pick(PATHS.len())].clone()
+            let there = std.sys.Fs.exists("$root/$path")?
+            match t.pick(5) {
+                0 => { if there { std.sys.Fs.remove("$root/$path")? } }
+                1 => {
+                    let to = PATHS[t.pick(PATHS.len())].clone()
+                    if there && to != path {
+                        std.sys.Fs.make_dir_all("$root/${std.path.parent(to) ?? ""}")?
+                        std.sys.Fs.rename("$root/$path", "$root/$to")?
+                    }
+                }
+                2 => { if there { put(root, path, std.sys.Fs.read_text("$root/$path") ?? "")? } }
+                _ => put(root, path, some_page(mut t))?,
+            }
+        }
+        let step = sync(root, "$base/step.idx", t.pick(4) == 0)?
+        let whole = sync(root, "$base/fresh-$round.idx", false)?
+        if std.sys.Fs.read("$base/step.idx")? != std.sys.Fs.read("$base/fresh-$round.idx")? { return false }
+        let _ = regenerate(root, step.dirs, step.index.docs)?
+        if !stale_files(root, whole.dirs, whole.index.docs).is_empty() { return false }
+        // A second sync has nothing to do: the generated files are not pages.
+        let again = sync(root, "$base/step.idx", false)?
+        if again.report.written || again.report.read != 0 { return false }
+    }
+    true
+}
+
+test "the index and the generated files after any edits equal fresh ones" {
+    verify.property(name: "edits_agree", seed: 20261224, trials: 120) { mut t =>
+        provide { std.sys.Host } { edits_agree(mut t) ?? false }
+    }
+}
+
+/// Builds an index in memory from paths and texts in path order.
+fn index_of(pages: Vec<(str, str)>) -> Index fails { BadIndex } {
+    let fresh = Fresh.new()
+    let docs: Vec<Doc> = []
+    for n in pages {
+        let file = FileStat { path: n.0.clone(), size: n.1.len(), mtime: 0 }
+        docs.push(read_doc(mut fresh, docs.len().to_u32(), file, digest(std.bytes.of_str(n.1)), n.1))
+    }
+    Index.decode(merge(Index.empty(), [], docs, fresh))?
+}
+
+fn paths(x: Index, q: Query) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in rank(x, q).hits { out.push(x.docs[h.doc].path.clone()) }
+    out
+}
+
+/// True when a word of the text is a query word, or a longer one, or has the same stem.
+fn answers(text: str, query: Vec<Vec<u8>>) -> bool {
+    let w = std.bytes.Bytes.new()
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let yes = false
+    words(text, mut w) { word, _ =>
+        for q in query {
+            stem(word, mut a)
+            stem(q, mut b)
+            if word == q.view_of() || (q.len() >= 4 && starts_with(word, q)) || a.view_of() == b.view_of() { yes = true }
+        }
+    }
+    yes
+}
+
+test "a search finds exactly the pages in the filter that hold a query word, and counts the others" {
+    verify.property(name: "search_agrees", seed: 7, trials: 300) { mut t =>
+        let pages: Vec<(str, str)> = []
+        for p in PATHS { if t.pick(3) > 0 { pages.push((p.clone(), some_page(mut t))) } }
+        let q = Query { text: "${VOCAB[t.pick(VOCAB.len())]} ${VOCAB[t.pick(VOCAB.len())]}", project: if t.pick(2) == 0 { "" } else { "a" },
+            kind: if t.pick(2) == 0 { "" } else { "runbook" }, archive: t.pick(2) == 0, inbox: t.pick(2) == 0, deprecated: t.pick(2) == 0 }
+        let query = query_words(q.text)
+        let want: Vec<str> = []
+        let left: u64 = 0
+        for n in pages {
+            let content = n.1.clone()
+            let kind = ""
+            let status = ""
+            if (try read_page(n.1)) is .Ok(page) {
+                content = "${page.title}\n${page.description}\nlock\n${std.text.join(page.asked_as, "\n")}\n${page.body}"
+                kind = page.kind.clone()
+                status = page.status.clone()
+            }
+            content.push("\n${file_name(n.0)}")
+            if !answers(content, query) { continue }
+            if !q.project.is_empty() && !(n.0.starts_with("projects/a/") || n.0.starts_with("archive/a/")) { continue }
+            if !q.kind.is_empty() && kind != "Runbook" { continue }
+            let archive = n.0.starts_with("archive/")
+            let inbox = n.0.starts_with("inbox/")
+            let shown = if archive { q.archive } else if inbox { q.inbox } else { status != "deprecated" || q.deprecated }
+            if shown { want.push(n.0.clone()) } else { left += 1 }
+        }
+        let same = false
+        if (try index_of(pages)) is .Ok(x) {
+            let r = rank(x, q)
+            let got = paths(x, q)
+            got.sort()
+            same = got == want && r.left_out.archive + r.left_out.inbox + r.left_out.deprecated == left
+        }
+        same
+    }
+}
+
+fn page(kind: str, title: str, more: str, body: str) -> str {
+    "---\ntype: $kind\ntitle: \"$title\"\ndescription: d\nstatus: stable\n$more---\n$body\n"
+}
+
+test "a title match ranks above a body match, and more matches above fewer" {
+    let x = index_of([
+        ("projects/a/body.md", page("Topic", "Other", "", "the lock is held")),
+        ("projects/a/many.md", page("Topic", "Other", "", "lock lock lock is held")),
+        ("projects/a/none.md", page("Topic", "Other", "", "nothing here")),
+        ("projects/a/title.md", page("Topic", "Lock", "", "the thing is held")),
+    ])?
+    assert paths(x, Query { text: "lock" }) == ["projects/a/title.md", "projects/a/many.md", "projects/a/body.md"]
+}
+
+test "a word of the file name counts more than one in the body and less than one in the title" {
+    let x = index_of([
+        ("projects/a/other.md", page("Topic", "Other", "", "the proration is held")),
+        ("projects/a/proration.md", page("Topic", "Fees by day", "", "the fee is held")),
+        ("projects/a/z-title.md", page("Topic", "Proration", "", "the fee is held")),
+    ])?
+    assert paths(x, Query { text: "proration" }) == ["projects/a/z-title.md", "projects/a/proration.md", "projects/a/other.md"]
+}
+
+test "error text under When to use of a runbook ranks above the same words elsewhere" {
+    let x = index_of([
+        ("projects/a/a-topic.md", page("Topic", "Other", "", "## When to use\n\nEADDRINUSE\n\n## Steps\n\nx")),
+        ("projects/a/b-steps.md", page("Runbook", "Other", "", "## When to use\n\nx\n\n## Steps\n\nEADDRINUSE")),
+        ("projects/a/c-use.md", page("Runbook", "Other", "", "## When to use\n\nEADDRINUSE\n\n## Steps\n\nx")),
+    ])?
+    assert paths(x, Query { text: "eaddrinuse" })[0] == "projects/a/c-use.md"
+}
+
+test "a full word ranks above a longer word that starts with it" {
+    let x = index_of([("personal/a.md", page("Topic", "T", "", "subagentic")), ("personal/b.md", page("Topic", "T", "", "subagent"))])?
+    assert paths(x, Query { text: "subagent" }) == ["personal/b.md", "personal/a.md"]
+}
+
+/// The obvious pattern match: try every length for each wildcard.
+fn plain_fits(p: [u8], s: [u8]) -> bool {
+    if p.len == 0 { return s.len == 0 }
+    if p.len >= 3 && p[0] == '*' && p[1] == '*' && p[2] == '/' {
+        if plain_fits(p[3..], s) { return true }
+        for i in 0..s.len { if s[i] == '/' && plain_fits(p[3..], s[i + 1..]) { return true } }
+        return false
+    }
+    if p.len == 2 && p[0] == '*' && p[1] == '*' { return true }
+    if p[0] == '*' {
+        for i in 0..=s.len {
+            if plain_fits(p[1..], s[i..]) { return true }
+            if i < s.len && s[i] == '/' { return false }
+        }
+        return false
+    }
+    s.len > 0 && (p[0] == s[0] || (p[0] == '?' && s[0] != '/')) && plain_fits(p[1..], s[1..])
+}
+
+test "path patterns agree with a plain matcher" {
+    verify.property(name: "patterns_agree", seed: 11, trials: 2000) { mut t =>
+        let parts: Vec<str> = ["a", "b", "ab", "*", "a*", "*b", "?", "**"]
+        let names: Vec<str> = ["a", "b", "ab", "aab", "abb"]
+        let want: Vec<str> = []
+        for _ in 0..t.uint_span(1, 4) { want.push(parts[t.pick(8)].clone()) }
+        let have: Vec<str> = []
+        for _ in 0..t.uint_span(1, 4) { have.push(names[t.pick(5)].clone()) }
+        let pattern = std.text.join(want, "/")
+        let path = std.text.join(have, "/")
+        // A pattern also covers everything below a folder that it matches.
+        let plain = false
+        for k in 1..=have.len() {
+            if plain_fits(pattern, std.text.join(have.slice(0, k), "/")) { plain = true }
+        }
+        path_fits(pattern, path) == plain
+    }
+}
+
+/// A valid page with random text in every place that a header edit must not touch.
+fn valid_page(mut t: std.Tape) -> str {
+    let lines: Vec<str> = ["type: Topic", "title: \"T ${some_words(mut t, 3)}\"", "description: d", "status: stable", "sources:\n  - resource: https://example.com/a",
+        "generated: { by: agent/x, at: 2026-12-25T00:00:00Z }"]
+    if t.pick(2) == 0 { lines.push("# a comment") }
+    if t.pick(2) == 0 { lines.push("extra:\n  deep:\n    - 1\n    - \"x: y\"") }
+    if t.pick(2) == 0 { lines.push("note: |\n  ${some_words(mut t, 4)}\n  verified: no") }
+    if t.pick(2) == 0 { lines.push("list:\n- a\n- b") }
+    let head: Vec<str> = []
+    while !lines.is_empty() {
+        let k = t.pick(lines.len())
+        head.push(lines[k].clone())
+        let _: Option<str> = try lines.remove(k)
+    }
+    let body = "${some_words(mut t, 6)}\n\n---\nverified: { by: x }\n---\n${if t.pick(2) == 0 { "no newline at the end" } else { "\n\n" }}"
+    "---\n${std.text.join(head, "\n")}\n---\n$body"
+}
+
+test "a header edit changes one key, and undoing it gives the same bytes" {
+    verify.property(name: "header_edit", seed: 3, trials: 500) { mut t =>
+        let text = valid_page(mut t)
+        let same = false
+        if (try set_header(text, "verified", "{ by: process:x, at: 2026-01-01T00:00:00Z }")) is .Ok(with) {
+            if (try read_page(with)) is .Ok(p) {
+                if (try set_header(with, "verified", "")) is .Ok(back) { same = back == text && p.trust == MACHINE }
+            }
+        }
+        same
+    }
+}
+
+test "any page survives a write and a read unchanged" {
+    verify.property(name: "round_trip", seed: 5, trials: 60) { mut t =>
+        let text = valid_page(mut t)
+        provide { std.sys.Host } {
+            let done: Option<bool> = try round_trip(text)
+            done ?? false
+        }
+    }
+}
+
+fn round_trip(text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError, BadIndex, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("wiki")?
+    let p = Place { root: "${dir.path()}/vault", index: "${dir.path()}/x.idx" }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.Fs.make_dir_all("${p.root}/projects")?
+    let w = write_page(p, "topics/one.md", text, "")?
+    let seen = show(p.root, sync(p.root, p.index, false)?.index, true, "topics/one.md", "")?
+    std.sys.Fs.read_text("${p.root}/topics/one.md")? == text && seen.markdown == text && seen.digest == w.digest
+}
+
+/// A small valid page.
+fn small(kind: str, title: str, body: str) -> str {
+    "---\ntype: $kind\ntitle: $title\ndescription: d\nstatus: draft\nsources: [{ resource: https://example.com }]\ngenerated: { by: agent/x, at: 2026-12-25T00:00:00Z }\n---\n$body\n"
+}
+
+/// The digest of a suggestion as it lies in the inbox.
+fn waits_as(p: Place, path: str) -> str needs { std.sys.Fs } { digest(std.bytes.of_str(read_or_none("${p.root}/$path"))) }
+
+fn read_or_none(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Fills a vault with a page and a suggestion for it, and returns the inbox path.
+fn vault_with_suggestion(p: Place) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError, BadIndex } {
+    std.sys.Fs.make_dir_all("${p.root}/projects")?
+    std.sys.Fs.make_dir_all("/idx")?
+    let live = write_page(p, "topics/one.md", small("Topic", "One", "old text"), "")?
+    suggest(p, "topics/one.md", small("Topic", "One", "new text"), live.digest)?.path
+}
+
+fn body_at(path: str) -> str needs { std.sys.Fs } {
+    match (try read_page(read_or_none(path))) { .Ok(page) => page.body.trim(), .Err(_) => "" }
+}
+
+/// Cuts the power at a random step of one command. Afterwards the page has the old text or the new
+/// text, the suggestion is still there or its text is, and the same command can finish the job.
+fn survives_a_cut(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sim.Disk } fails { Failure, std.sys.IoError, BadIndex } {
+    let p = Place { root: "/vault", index: "/idx/x.idx" }
+    // With a repository the command also keeps its notes for Git. Git itself does not run here.
+    if t.pick(2) == 0 { std.sys.Fs.make_dir_all("/vault/.git")? }
+    let inbox = vault_with_suggestion(p)?
+    let what = t.pick(3)
+    let page = "/vault/topics/one.md"
+    let expect = digest(std.bytes.of_str(read_or_none(page)))
+    let next = small("Topic", "One", "new text")
+    let _ = std.sim.Disk.run(.Cut { at: t.uint_span(1, 70), before: t.pick(2) == 0 })?
+    let _: Option<Written> = if what == 0 { try write_page(p, "topics/one.md", next, expect) }
+        else if what == 1 { try accept(p, inbox, waits_as(p, inbox), Approval { by: "process:x" }) }
+        else { try reject(p, inbox, "no") }
+    let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1000) })?
+
+    let now = body_at(page)
+    if now != "old text" && now != "new text" { return false }
+    if what == 2 && now != "old text" { return false }
+    let kept = body_at("/vault/$inbox") == "new text"
+    let gone = "/vault/archive/inbox/${slug_of(inbox)}.md"
+    if what == 0 {
+        if !kept { return false }
+        let again = write_page(p, "topics/one.md", next, digest(std.bytes.of_str(read_or_none(page))))?
+        return again.path == "topics/one.md" && read_or_none(page) == next
+    }
+    if what == 1 {
+        if !kept { return now == "new text" }
+        let _ = accept(p, inbox, waits_as(p, inbox), Approval { owner: false, by: "process:x" })?
+        return body_at(page) == "new text" && read_or_none("/vault/$inbox").is_empty()
+    }
+    if !kept { return body_at(gone) == "new text" }
+    let _ = reject(p, inbox, "no")?
+    body_at(gone) == "new text" && read_or_none("/vault/$inbox").is_empty()
+}
+
+test "a cut in any step of write, accept or reject loses and breaks nothing" {
+    verify.property(name: "survives_a_cut", seed: 17, trials: 600) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let done: Option<bool> = try survives_a_cut(mut t)
+            done ?? false
+        }
+    }
+}
+
+/// Runs a step and keeps only the refusal code; other failures end the test.
+fn try_write(p: Place, path: str, text: str, expect: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, BadIndex } {
+    try { let _ = write_page(p, path, text, expect)?; "ok" } catch { Failure { code, .. } => code.clone(), _ => ? }
+}
+fn try_accept(p: Place, path: str, owner: bool, by: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, BadIndex } {
+    try { let _ = accept(p, path, waits_as(p, path), Approval { owner, by: by.clone() })?; "ok" } catch { Failure { code, .. } => code.clone(), _ => ? }
+}
+fn try_suggest(p: Place, path: str, text: str, expect: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, BadIndex } {
+    try { let _ = suggest(p, path, text, expect)?; "ok" } catch { Failure { code, .. } => code.clone(), _ => ? }
+}
+
+test "only accept with owner approves a decision or changes an approved page" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let p = Place { root: "/vault", index: "/idx/x.idx" }
+        std.sys.Fs.make_dir_all("/vault/projects")?
+        std.sys.Fs.make_dir_all("/idx")?
+        let decision = small("Decision", "D", "choice")
+        let stable = decision.replace("status: draft", "status: stable")
+        let human = stable.replace("status: stable", "status: stable\nverified: { by: human:owner, at: 2026-12-25T00:00:00Z }")
+        assert try_write(p, "topics/d.md", stable, "")? == "owner"
+        assert try_write(p, "topics/d.md", human, "")? == "owner"
+        assert try_suggest(p, "topics/d.md", human, "")? == "owner"
+        assert try_write(p, "personal/me.md", stable.replace("Decision", "Topic"), "")? == "owner"
+        let waits = suggest(p, "topics/d.md", decision, "")?.path
+        assert try_suggest(p, "topics/d.md", decision, "")? == "exists"
+        assert try_accept(p, waits, false, "")? == "owner"
+        assert try_accept(p, waits, false, "agent/x")? == "owner"
+        assert try_accept(p, waits, true, "human:me")? == "owner"
+        let live = accept(p, waits, waits_as(p, waits), Approval { owner: true, by: "" })?
+        assert live.trust == OWNER && live.status == "stable" && live.path == "topics/d.md"
+        assert !std.sys.Fs.exists("/vault/$waits")?
+        // The approval belongs to that text. An agent cannot put other text under it.
+        assert try_write(p, "topics/d.md", decision, live.digest)? == "owner"
+        assert try_write(p, "topics/d.md", decision.replace("Decision", "Topic"), live.digest)? == "owner"
+        let change = suggest(p, "topics/d.md", small("Topic", "D", "other"), live.digest)?.path
+        assert try_accept(p, change, false, "agent/x")? == "owner"
+        // After a change by hand the approval no longer counts, but the page is still the owner's.
+        std.sys.Fs.write("/vault/topics/d.md", std.bytes.of_str(read_or_none("/vault/topics/d.md").replace("choice", "other choice")))?
+        let by_hand = read_or_none("/vault/topics/d.md")
+        assert read_page(by_hand)?.trust == CHANGED
+        assert try_write(p, "topics/d.md", decision.replace("Decision", "Topic"), digest(std.bytes.of_str(by_hand)))? == "owner"
+    }
+}
+
+test "a page that changed under a writer or a suggestion is a conflict" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let p = Place { root: "/vault", index: "/idx/x.idx" }
+        let waits = vault_with_suggestion(p)?
+        let old = digest(std.bytes.of_str(read_or_none("/vault/topics/one.md")))
+        assert try_write(p, "topics/one.md", small("Topic", "One", "second"), "")? == "conflict"
+        assert try_write(p, "topics/one.md", small("Topic", "One", "second"), old)? == "ok"
+        assert try_write(p, "topics/one.md", small("Topic", "One", "third"), old)? == "conflict"
+        assert try_write(p, "topics/none.md", small("Topic", "N", "x"), old)? == "conflict"
+        assert try_accept(p, waits, false, "agent/x")? == "conflict"
+        // A suggestion must name the text that its writer read, or it would undo what came after.
+        assert try_suggest(p, "topics/one.md", small("Topic", "One", "from the first text"), old)? == "conflict"
+        assert try_suggest(p, "topics/one.md", small("Topic", "One", "from no text"), "")? == "conflict"
+        assert try_suggest(p, "topics/none.md", small("Topic", "N", "x"), old)? == "conflict"
+        assert body_at("/vault/topics/one.md") == "second"
+        assert try_write(p, "topics/../../out.md", small("Topic", "N", "x"), "")? == "invalid"
+    }
+}
+
+test "text with a secret is refused, and names of secrets are not" {
+    let key = "ghp_".concat("a1b2c3d4e5f6g7h8i9j0a1b2c3d4e5f6g7h8")
+    assert find_secrets("x\nuse $key now")[0].line == 2
+    assert find_secrets("DB_PASSWORD=".concat("hunter2hunter2hunter2")).len() == 1
+    assert find_secrets("postgres://me:".concat("hunter2x9@db.example.com/x")).len() == 1
+    assert find_secrets("-----BEGIN RSA ".concat("PRIVATE KEY-----")).len() == 1
+    assert find_secrets("Set GITHUB_TOKEN to the value at op://github/token. password: <your password>").is_empty()
+    assert find_secrets("postgres://postgres:postgres@localhost:5432/dev").is_empty()
+    assert find_secrets("commit 0a1b2c3d4e5f60718293a4b5c6d7e8f901234567, sk-foo, task-runner-with-a-very-long-name-1234567890").is_empty()
+}
+
+test "an unknown command names the nearest one" {
+    assert nearest_command("lint") == "check"
+    assert nearest_command("search") == "find"
+    assert nearest_command("fnid") == "find"
+    assert nearest_command("sugest") == "suggest"
+    assert nearest_command("Show") == "show"
+    assert nearest_command("xyzzyx") == "help"
+}

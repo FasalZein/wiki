@@ -1,0 +1,7 @@
+Package {
+    name: "wiki"
+    version: "0.1.0"
+    entry: "wiki.main"
+    deps: [Dep { name: "md", source: .Blood }, Dep { name: "yaml", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,198 @@
+namespace wiki
+
+fn stem_of(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    stem(word, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "the stem joins the forms of a word, and leaves short words and other scripts alone" {
+    for pair in [("migrate", "migr"), ("migration", "migr"), ("prorating", "pror"), ("proration", "pror"), ("stopped", "stop"), ("applied", "appli"), ("apply", "appli"),
+        ("code", "cod"), ("coding", "cod"), ("using", "using"), ("string", "string"), ("quickly", "quick"), ("policy", "polici"), ("carrier", "carri"),
+        ("order", "order"), ("installed", "install"), ("bed", "bed"), ("v2ing", "v2ing"), ("überholen", "überholen")] {
+        assert stem_of(pair.0) == pair.1
+    }
+}
+
+const ROOTS: [str; 14] = ["migr", "appl", "stopp", "cod", "us", "str", "sh", "e", "oper", "install", "qu", "rel", "ear", "a"]
+const ENDS: [str; 28] = ["", "e", "y", "i", "s", "ization", "isation", "ational", "ating", "ation", "ated", "ator", "ates", "ate", "ment", "ness", "able", "ible", "ing", "ion", "ied", "ier", "ed", "er", "or", "al", "ly", "ive"]
+
+test "words with one stem share their first three letters" {
+    let same: u64 = 0
+    verify.property(name: "stems_share_a_start", seed: 21, trials: 20000) { mut t =>
+        let root = t.pick(14)
+        let a = "${ROOTS[root]}${ENDS[t.pick(28)]}"
+        let b = "${ROOTS[if t.pick(2) == 0 { root } else { t.pick(14) }]}${ENDS[t.pick(28)]}${ENDS[t.pick(28)]}"
+        let one = stem_of(a) == stem_of(b)
+        if one && a != b { same += 1 }
+        !one || a == b || (a.len() >= 3 && b.len() >= 3 && a[0..3] == b[0..3])
+    }
+    assert same > 100
+}
+
+const TERMS: [str; 9] = ["lock", "locking", "worktree", "safety", "safe", "migrate", "migration", "index", "toolCall"]
+
+fn some_terms(mut t: std.Tape, most: u64) -> str {
+    let out: Vec<str> = []
+    for _ in 0..t.uint_span(0, most) { out.push(TERMS[t.pick(9)].clone()) }
+    std.text.join(out, " ")
+}
+
+test "without pairs, the order of the query words changes nothing" {
+    verify.property(name: "order_free", seed: 22, trials: 300) { mut t =>
+        let pages: Vec<(str, str)> = []
+        for i in 0..t.uint_span(1, 6) {
+            pages.push(("projects/a/p$i.md", page("Topic", some_terms(mut t, 3), "asked_as: [\"${some_terms(mut t, 4)}\", \"${some_terms(mut t, 4)}\"]\n", some_terms(mut t, 8))))
+        }
+        let left: Vec<str> = []
+        for _ in 0..t.uint_span(1, 5) { left.push(TERMS[t.pick(9)].clone()) }
+        // The filler word between them keeps two query words from being a pair.
+        let first = std.text.join(left, " the ")
+        let mixed: Vec<str> = []
+        while !left.is_empty() {
+            let k = t.pick(left.len())
+            mixed.push(left[k].clone())
+            let _: Option<str> = try left.remove(k)
+        }
+        let same = false
+        if (try index_of(pages)) is .Ok(x) {
+            let a = rank(x, Query { text: first }).hits
+            let b = rank(x, Query { text: std.text.join(mixed, " the ") }).hits
+            same = a.len() == b.len()
+            for i in 0..a.len() { if same && (a[i].doc != b[i].doc || a[i].score != b[i].score) { same = false } }
+        }
+        same
+    }
+}
+
+test "a worse asked_as line does not change what the lines of a page give" {
+    verify.property(name: "best_asked", seed: 23, trials: 2000) { mut t =>
+        let sums: Vec<f64> = []
+        let sizes: Vec<u32> = []
+        for _ in 0..t.uint_span(1, 6) { sums.push(t.pick(1000).to_f64() / 100.0); sizes.push(t.uint_span(1, 20).to_u32()) }
+        let before = best_asked(sums, sizes)
+        let words = t.uint_span(1, 20).to_u32()
+        // Not more than the best line gives, for its own length.
+        sums.push(before * (0.5 + 0.5 * words.to_f64() / 8.0) * t.pick(100).to_f64() / 100.0)
+        sizes.push(words)
+        best_asked(sums, sizes) == before
+    }
+}
+
+test "words together in one asked_as line count more than the same words in two lines" {
+    let x = index_of([
+        ("topics/a-two.md", page("Topic", "T", "asked_as: [\"lock\", \"safety\"]\n", "x")),
+        ("topics/b-one.md", page("Topic", "T", "asked_as: [\"lock safety\"]\n", "x")),
+    ])?
+    // With a filler word between them, the query words are no pair.
+    assert paths(x, Query { text: "lock the safety" }) == ["topics/b-one.md", "topics/a-two.md"]
+}
+
+fn entries(x: Index, mark: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..x.n_words {
+        let key = std.text.from_utf8_lossy(x.word(i))
+        if key.starts_with(mark) { x.each_post(i) { p => out.push("${key[1..]} ${p.doc}:${p.note}") } }
+    }
+    std.text.join(out, ", ")
+}
+
+test "pairs come from one title, description, heading or asked_as line, and pairs and lines hold each word once" {
+    let x = index_of([
+        ("topics/a.md", page("Topic", "T", "asked_as: [\"one lock\", \"safety two\"]\n", "lock safety")),
+        ("topics/b.md", page("Topic", "T", "asked_as: [\"lock safety lock safety\"]\n", "## Port in use\n\nx")),
+        ("topics/c.md", page("Topic", "Tool call", "", "x")),
+    ])?
+    assert entries(x, PAIR) == "in use 1:0, lock safety 1:0, one lock 0:0, port in 1:0, safety lock 1:0, safety two 0:0, tool call 2:0"
+    assert entries(x, LINE) == "lock 0:0, lock 1:0, one 0:0, safety 0:1, safety 1:0, two 0:1"
+    assert x.docs[0].asked == [2, 2] && x.docs[1].asked == [4]
+}
+
+// The pages and scores below come from the reference of the ranking, lab/rank.ts: every field, stems, longer words,
+// camelCase, pairs, lines, projects, and pages that a search leaves out.
+fn reference() -> Vec<(str, str)> {
+    [
+        ("archive/a/old.md", "---\ntype: Topic\ntitle: \"Migrating the database\"\ndescription: \"Old text\"\nstatus: stable\n---\nThe database migration.\n"),
+        ("inbox/2026-01-01-new.md", "---\ntype: Topic\ntitle: \"Database migrations\"\ndescription: \"Waits\"\nstatus: stable\nsuggested: { to: topics/x.md }\n---\nMigrate the database.\n"),
+        ("projects/a/a.md", "---\ntype: Project\ntitle: \"Project A\"\ndescription: \"Everything about the migrations\"\nstatus: stable\n---\n# Project A\n\nSee databases and the applied policy.\n"),
+        ("projects/a/broken.md", "No header here, only a database migration.\n"),
+        ("projects/a/database-move.md", "---\ntype: Runbook\ntitle: \"Move the data\"\ndescription: \"Database migration by hand\"\nstatus: stable\ntags: [database, policies]\nasked_as: [\"how do I migrate the database\", \"database moved to a new server and now nothing works at all\", \"migrations\"]\n---\n# Move\n\n## When to use\n\nThe databaseMigration stopped.\n\n## Steps\n\nApply the policy. Migrate. Migrate.\n"),
+        ("projects/a/gone.md", "---\ntype: Topic\ntitle: \"Database migration\"\ndescription: \"Replaced\"\nstatus: deprecated\n---\nDatabase migration\n"),
+        ("projects/b/quick.md", "---\ntype: Lesson\ntitle: \"Quickly applied\"\ndescription: \"Policy database\"\nstatus: stable\nasked_as: [\"apply a policy quickly\", 5]\n---\n## Database migration\n\nThe policy applies to migrators.\n"),
+        ("topics/other.md", "---\ntype: Topic\ntitle: \"Other\"\ndescription: \"Nothing\"\nstatus: stable\n---\nCoding and stopping.\n"),
+    ]
+}
+
+fn assert_scores(x: Index, want: Vec<(str, str, str)>) {
+    for w in want {
+        let got: Vec<str> = []
+        for h in rank(x, Query { text: w.0.clone(), project: w.1.clone() }).hits { got.push("${x.docs[h.doc].path} ${std.f64.round(h.score * 1.0e6).to_u64()}") }
+        assert std.text.join(got, "\n") == w.2
+    }
+}
+
+test "scores equal those of the reference" {
+    assert_scores(index_of(reference())?, [
+        ("database migration", "", "projects/a/database-move.md 3580270\nprojects/b/quick.md 2397797\nprojects/a/a.md 800048\nprojects/a/broken.md 602102"),
+        ("How do I migrate the database?", "a", "projects/a/database-move.md 2203198\nprojects/a/a.md 504087\nprojects/a/broken.md 388461"),
+        ("apply policy quickly", "", "projects/b/quick.md 15078992\nprojects/a/database-move.md 1150821\nprojects/a/a.md 821416"),
+        ("stop code", "", "topics/other.md 2115618\nprojects/a/database-move.md 1001238"),
+        ("policy database migration database migration", "b", "projects/b/quick.md 5150370"),
+    ])
+}
+
+test "scores equal those of the reference: starts of words, ties, and lines with variants and joined words" {
+    let x = index_of([
+        ("topics/a-tie.md", page("Topic", "Tie", "", "The rancher sells portugal wine.")),
+        ("topics/b-tie.md", page("Topic", "Tie", "", "The rancher sells portugal wine.")),
+        ("topics/both.md", page("Topic", "Both", "asked_as: [\"migrate migration of locks\"]\n", "x")),
+        ("topics/joined.md", page("Topic", "Joined", "asked_as: [\"migrateLocksSearchServer\"]\n", "x")),
+        ("topics/other-form.md", page("Topic", "Other form", "asked_as: [\"locks migrated\"]\n", "x")),
+        ("topics/short.md", page("Topic", "Short", "", "We ran to the port.")),
+    ])?
+    assert x.docs[3].asked == [5]
+    assert_scores(x, [
+        ("ran", "", "topics/short.md 1120324"),
+        ("port", "", "topics/short.md 504107\ntopics/a-tie.md 277259\ntopics/b-tie.md 277259"),
+        ("migrate", "", "topics/joined.md 2701497\ntopics/both.md 2265771\ntopics/other-form.md 1380478"),
+        ("migrate the locks", "", "topics/joined.md 5161419\ntopics/both.md 4407117\ntopics/other-form.md 4093023"),
+        ("rancher wine", "", "topics/a-tie.md 1497628\ntopics/b-tie.md 1497628"),
+    ])
+}
+
+test "a filter narrows the ranked pages, and a switch adds pages to all counts" {
+    let x = index_of(reference())?
+    let all = rank(x, Query { text: "database" })
+    assert all.searched == 5 && all.hits.len() == 4 && all.left_out == LeftOut { deprecated: 1, inbox: 1, archive: 1 }
+    let more = rank(x, Query { text: "database", archive: true, inbox: true, deprecated: true })
+    assert more.searched == 8 && more.hits.len() == 7 && more.left_out == LeftOut {}
+    let few = rank(x, Query { text: "database", kind: "lesson" })
+    assert few.searched == 1 && few.hits.len() == 1 && few.left_out == LeftOut {}
+}
+
+test "an index of the version before is refused" {
+    let fresh = Fresh.new()
+    let doc = read_doc(mut fresh, 0, FileStat { path: "topics/a.md", size: 1, mtime: 0 }, "", "lock")
+    let data = merge(Index.empty(), [], [doc], fresh)
+    assert (try Index.decode(data.clone())).is_ok()
+    assert data[6..8].to_vec() == std.bytes.of_str("06")
+    data[7] = '5'
+    assert (try Index.decode(move data)).is_err()
+}
+
+fn problems_with(more: str) -> Vec<Problem> fails { Problem } {
+    let p = read_page("---\ntype: Topic\ntitle: T\ndescription: d\nstatus: stable\nsources: [{ resource: https://example.com }]\ngenerated: { by: agent/x, at: 2026-12-25T00:00:00Z }\n$more\n---\nx\n")?
+    let out = check_page("topics/t.md", "topics/t.md", p, outline(p.body), true)
+    for a in advise("topics/t.md", p) { out.push(a.clone()) }
+    out
+}
+
+test "asked_as is a list of texts, with a warning above eight lines" {
+    for good in ["", "asked_as: []", "asked_as: [port in use, \"error: 5\"]", "asked_as: [a, b, c, d, e, f, g, h]", "asked: 5"] { assert problems_with(good)?.is_empty() }
+    for bad in ["asked_as: port in use", "asked_as:", "asked_as: { a: b }", "asked_as: [a, 5]", "asked_as:\n  - error: 5", "asked_as: [[a]]"] {
+        let found = problems_with(bad)?
+        assert found.len() == 1 && found[0].rule == "header.asked_as" && found[0].level == "error"
+    }
+    let many = problems_with("asked_as: [a, b, c, d, e, f, g, h, i]")?
+    assert many.len() == 1 && many[0].rule == "header.asked_as" && many[0].level == "warning"
+}

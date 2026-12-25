@@ -1,0 +1,101 @@
+namespace wiki
+
+/// What one sync did. `read` counts the notes whose content was read.
+@derive(std.Json)
+pub struct SyncReport {
+    pages: u64 = 0,
+    added: u64 = 0,
+    edited: u64 = 0,
+    deleted: u64 = 0,
+    renamed: u64 = 0,
+    touched: u64 = 0,
+    unchanged: u64 = 0,
+    read: u64 = 0,
+    rebuilt: bool = false,
+    written: bool = false,
+    problems: Vec<Problem>,
+}
+
+/// `dirs` are the folders of the vault, for the generated files.
+pub struct Synced { index: Index, report: SyncReport, dirs: Vec<str> }
+
+/// Loads the index file, or `.None` when it is missing, damaged or of another version.
+fn load_index(file: str) -> Option<Index> needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(file) else { return .None }
+    (try Index.decode(move data)).ok()
+}
+
+/// Brings the index file up to date with the vault and returns it.
+///
+/// A note is read when it is new, when its size or modification time differs from the index, or always
+/// with `full`. A read note whose digest is unchanged keeps its words. The file is replaced in one
+/// rename, and only when something changed, so a reader never sees half an index.
+pub fn sync(root: str, file: str, full: bool) -> Synced needs { std.sys.Fs } fails { std.sys.IoError, BadIndex } {
+    let found = scan(root)?
+    let report = SyncReport { problems: std.mem.take(mut found.problems) }
+    let old = match load_index(file) {
+        .Some(x) => x,
+        .None => { report.rebuilt = true; Index.empty() }
+    }
+    let moved: Vec<u32> = Vec.filled(old.docs.len(), GONE)
+    let docs: Vec<Doc> = Vec.with_capacity(found.pages.len())
+    let fresh = Fresh.new()
+    let new_digests: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    for f in found.pages {
+        while i < old.docs.len() && std.text.cmp(old.docs[i].path, f.path) is .Less { i += 1 }
+        let known = i < old.docs.len() && old.docs[i].path == f.path
+        let id = docs.len().to_u32()
+        if known && !full && old.docs[i].size == f.size && old.docs[i].mtime == f.mtime {
+            moved[i] = id
+            docs.push(old.docs[i].clone())
+            report.unchanged += 1
+            continue
+        }
+        let bytes: Vec<u8> = []
+        match (try std.sys.Fs.read("$root/${f.path}")) {
+            .Ok(b) => { bytes = b }
+            .Err(e) => {
+                report.problems.push(Problem { path: f.path.clone(), rule: "path.unreadable", message: "${e.kind}" })
+                continue
+            }
+        }
+        report.read += 1
+        let sum = digest(bytes)
+        if known && old.docs[i].digest == sum {
+            if old.docs[i].size == f.size && old.docs[i].mtime == f.mtime { report.unchanged += 1 }
+            else { report.touched += 1 }
+            moved[i] = id
+            docs.push(Doc { size: f.size, mtime: f.mtime, ..old.docs[i].clone() })
+            continue
+        }
+        let .Ok(text) = try std.text.from_utf8(bytes) else {
+            report.problems.push(Problem { path: f.path.clone(), rule: "document.utf8", message: "Note is not valid UTF-8" })
+            continue
+        }
+        docs.push(read_doc(mut fresh, id, f, sum, text))
+        if known { report.edited += 1 } else {
+            report.added += 1
+            new_digests.insert(sum.clone(), (new_digests.get_cloned(sum) ?? 0) + 1)
+        }
+    }
+    // A note that left one path and appeared at another with the same bytes was renamed.
+    let kept: Set<str> = Set.new()
+    for d in docs { kept.insert(d.path.clone()) }
+    for d in old.docs {
+        if kept.contains(d.path) { continue }
+        let n = new_digests.get_cloned(d.digest) ?? 0
+        if n > 0 {
+            new_digests.insert(d.digest.clone(), n - 1)
+            report.renamed += 1
+            report.added -= 1
+        } else { report.deleted += 1 }
+    }
+    report.pages = docs.len()
+    let changed = report.rebuilt || report.added + report.edited + report.deleted + report.renamed + report.touched > 0
+    if !changed { return Synced { index: old, report, dirs: found.dirs } }
+    let data = merge(old, moved, docs, fresh)
+    std.sys.Fs.write_atomic(file, data)?
+    report.written = true
+    Synced { index: Index.decode(move data)?, report, dirs: found.dirs }
+}

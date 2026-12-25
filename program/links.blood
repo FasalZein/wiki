@@ -1,0 +1,102 @@
+namespace wiki
+
+/// Decodes `%XX`; `.None` for a broken sequence or bytes that are not UTF-8.
+fn percent_decode(s: str) -> Option<str> {
+    if !s.contains("%") { return .Some(s.clone()) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != '%' { out.push_byte(c); i += 1; continue }
+        if i + 2 >= s.len() { return .None }
+        let .Some(hi) = std.enc.hex_nibble(s.byte(i + 1)) else { return .None }
+        let .Some(lo) = std.enc.hex_nibble(s.byte(i + 2)) else { return .None }
+        out.push_byte(hi * 16 + lo)
+        i += 3
+    }
+    (try out.to_str()).ok()
+}
+
+/// The scheme in lower case; empty for a local target.
+fn scheme_of(s: str) -> str {
+    for i in 0..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        if c == ':' { return std.text.ascii_lower_str(s[0..i].clone()) }
+        let letter = c >= 'a' && c <= 'z'
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-')) { return "" }
+    }
+    ""
+}
+
+/// Joins a target to the folder of `file`; `.None` when it leaves the vault.
+fn resolve_target(file: str, target: str) -> Option<str> {
+    let parts = file.split("/")
+    parts.truncate(parts.len() - 1)
+    for p in target.split("/") {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if parts.is_empty() { return .None }
+            parts.truncate(parts.len() - 1)
+        } else { parts.push(p.clone()) }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Where a link leads.
+pub enum Target {
+    Web
+    Here
+    Local { path: str }
+    Old { page: OldPage }
+    Bad { why: str }
+}
+
+/// Reads one link destination of the page at `file`, without a look at the disk. A path that starts
+/// with `/` is refused in the text, because Obsidian and GitHub do not agree on its root.
+pub fn read_link(file: str, url: str) -> Target {
+    let stop = url.len()
+    for i in 0..url.len() { if url.byte(i) == '?' || url.byte(i) == '#' { stop = i; break } }
+    let .Some(target) = percent_decode(url[0..stop].clone()) else { return .Bad("Malformed percent encoding") }
+    let scheme = scheme_of(target)
+    if scheme == "http" || scheme == "https" || scheme == "mailto" {
+        let rest = target[scheme.len() + 1..].trim()
+        return if rest.is_empty() || rest == "//" { .Bad("Empty web address") } else { .Web }
+    }
+    if !scheme.is_empty() { return .Bad("Unsupported link scheme") }
+    if target.is_empty() { return .Here }
+    if target.starts_with("/") || target.contains("\\") || target.contains("\0") { return .Bad("Use a relative path with forward slashes") }
+    match resolve_target(file, target) { .Some(path) => .Local(path.clone()), .None => .Bad("Target leaves the vault") }
+}
+
+/// Where a header value leads: from the vault root with `/`, else from the page.
+pub fn read_header_link(file: str, value: str) -> Target {
+    if value.is_empty() { return .Here }
+    if value.starts_with("wiki-history:") {
+        return match old_page(value) { .Some(p) => .Old(OldPage { path: p.path.clone(), commit: p.commit.clone() }), .None => .Bad("Write wiki-history:<old path>@<commit>") }
+    }
+    let scheme = scheme_of(value)
+    if scheme == "file" { return .Bad("A file on one computer is not a source that others can read") }
+    if !scheme.is_empty() && value.contains("://") { return .Web }
+    // What a person knows at first hand has no address.
+    if scheme == "person" { return if value[7..].trim().is_empty() { .Bad("Write person:NAME") } else { .Web } }
+    let at = if value.starts_with("/") { "index.md" } else { file.clone() }
+    match resolve_target(at, value) { .Some(path) => .Local(path.clone()), .None => .Bad("Target leaves the vault") }
+}
+
+/// The vault path of a header value; empty for a web address and everything else outside the vault.
+pub fn header_path(file: str, value: str) -> str {
+    if read_header_link(file, value) is .Local(path) { path.clone() } else { "" }
+}
+
+/// Every vault path that the page points to in its text, sources and `superseded_by`; sorted, each once.
+pub fn local_links(file: str, page: Page, shape: Outline) -> Vec<str> {
+    let out: Vec<str> = []
+    for url in shape.links { if read_link(file, url) is .Local(path) { if !path.is_empty() { out.push(path.clone()) } } }
+    for s in page.sources { let p = header_path(file, s); if !p.is_empty() { out.push(p) } }
+    let next = header_path(file, page.superseded_by)
+    if !next.is_empty() { out.push(next) }
+    out.sort()
+    let each: Vec<str> = []
+    for p in out { if each.is_empty() || each[each.len() - 1] != p { each.push(p.clone()) } }
+    each
+}

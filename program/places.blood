@@ -1,0 +1,58 @@
+namespace wiki
+
+// What the search places outside the vault share: GitHub and the session logs.
+
+const SNIPPET: u64 = 300
+
+/// A line of a text and how many distinct query words it holds.
+pub struct Line { text: str, words: u64 }
+
+/// The line with the most distinct query words, the first of equals; without any, the first line with text.
+pub fn best_line(text: str, query: Vec<Vec<u8>>, mut w: std.bytes.Bytes) -> Line {
+    let best = Line { text: "", words: 0 }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let n = holds(line, query, mut w)
+        if best.text.is_empty() || n > best.words { best = Line { text: line, words: n } }
+    }
+    best
+}
+
+/// A line, masked and cut to a short piece around the first query word.
+pub fn snippet(found: str, query: Vec<Vec<u8>>) -> str {
+    // Mask first: a token cut in half could pass as a harmless word.
+    let line = mask(found)
+    if line.len() <= SNIPPET { return line }
+    let first = line.len()
+    for stem in stems(query) {
+        if (try std.text.find_fold_from(line, stem, 0)).ok() is .Some(at) { first = std.num.min(first, at) }
+    }
+    if first == line.len() { first = 0 }
+    let from = line.floor_char_boundary(if first > 80 { first - 80 } else { 0 })
+    let to = line.floor_char_boundary(std.num.min(from + SNIPPET, line.len()))
+    "${if from > 0 { "…" } else { "" }}${line[from..to]}${if to < line.len() { "…" } else { "" }}"
+}
+
+/// For each query word, text that every line with the word holds, ignoring ASCII case. It is empty when
+/// there is no such text, and an empty text is found everywhere.
+pub fn stems(query: Vec<Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in query {
+        let s = (try std.text.from_utf8_slice(word)).ok() ?? ""
+        for i in 0..s.len() { if s.byte(i) >= 128 { s = ""; break } }
+        // `memories` counts as the word `memory`.
+        if s.ends_with("y") { s = s[0..s.len() - 1].clone() }
+        out.push(s)
+    }
+    out
+}
+
+/// The first line of an error text, masked and cut.
+pub fn short_error(text: str) -> str {
+    for raw in text.lines() {
+        let line = mask(raw.trim())
+        if !line.is_empty() { return line[0..line.floor_char_boundary(std.num.min(line.len(), SNIPPET))].clone() }
+    }
+    "no message"
+}

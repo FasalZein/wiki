@@ -1,0 +1,406 @@
+namespace wiki
+
+/// The fields of a page, as the ranking counts them. The words under `When to use` of a runbook are also in the body.
+pub const FIELDS: u64 = 8
+const FILE_NAME: u32 = 0
+const TITLE: u32 = 1
+const DESCRIPTION: u32 = 2
+const TAG: u32 = 3
+const HEADING: u32 = 4
+const WHEN_TO_USE: u32 = 5
+const ASKED_AS: u32 = 6
+const BODY: u32 = 7
+
+/// What the index keeps of one page. `target` is where a suggestion wants to go, `links` are the vault
+/// paths it points to, `lengths` has the number of words in each field, and `asked` that of each `asked_as` line.
+pub struct Doc {
+    path: str,
+    size: u64,
+    mtime: i64,
+    digest: str,
+    kind: str,
+    status: str,
+    trust: str,
+    title: str,
+    description: str,
+    stale_after: str,
+    target: str,
+    applies_to: Vec<str>,
+    links: Vec<str>,
+    lengths: [u32; 8],
+    asked: Vec<u32>,
+}
+
+/// One entry of the index: a page, and what the kind of key says about it.
+///
+/// - A word: `note` is `field + FIELDS * count`, one entry for each field that holds the word.
+/// - `PAIR`, a word, a blank and a word: two words side by side in the title, the description, a heading or
+///   an `asked_as` line. `note` is 0.
+/// - `LINE` and a word: `note` is the number of an `asked_as` line that holds the word.
+///
+/// No word starts with these two marks, so a search for words never meets the other keys.
+@derive(Copy, Eq)
+pub struct Post { doc: u32, note: u32 }
+
+pub const PAIR: str = " "
+pub const LINE: str = "\n"
+
+/// Words of newly read notes, before they join an index. Notes are added in path order.
+pub struct Fresh {
+    ids: Map<Vec<u8>, ()>,
+    posts: Vec<Vec<Post>>,
+    word: std.bytes.Bytes,
+    key: std.bytes.Bytes,
+}
+
+pub fn Fresh.new() -> Fresh { Fresh { ids: Map.new(), posts: [], word: std.bytes.Bytes.new(), key: std.bytes.Bytes.new() } }
+
+fn Fresh.id_of(mut fresh: Fresh, key: [u8]) -> u64 {
+    if fresh.ids.index_of_slice_opt(key) is .Some(id) { return id }
+    fresh.ids.insert(key.to_vec(), ())
+    fresh.posts.push([])
+    fresh.posts.len() - 1
+}
+
+/// Counts the words of one field of page `id`. Parts of a camelCase word count, but do not make the field longer.
+fn count_words(mut fresh: Fresh, id: u32, mut doc: Doc, field: u32, text: str) {
+    let word = std.mem.take(mut fresh.word)
+    words(text, mut word) { w, whole =>
+        if whole { doc.lengths[field.to_u64()] += 1 }
+        let k = fresh.id_of(w)
+        let at = fresh.posts[k].len()
+        while at > 0 && fresh.posts[k][at - 1].doc == id && fresh.posts[k][at - 1].note % FIELDS.to_u32() != field { at -= 1 }
+        if at > 0 && fresh.posts[k][at - 1].doc == id { fresh.posts[k][at - 1].note += FIELDS.to_u32() }
+        else { fresh.posts[k].push(Post { doc: id, note: field + FIELDS.to_u32() }) }
+    }
+    fresh.word = word
+}
+
+/// Adds an entry under the key in `fresh.key`, once.
+fn Fresh.add_once(mut fresh: Fresh, post: Post) {
+    let key = std.mem.take(mut fresh.key)
+    let k = fresh.id_of(key)
+    fresh.key = key
+    let n = fresh.posts[k].len()
+    if n == 0 || fresh.posts[k][n - 1] != post { fresh.posts[k].push(post) }
+}
+
+pub fn put_pair(mut key: std.bytes.Bytes, left: [u8], right: [u8]) {
+    key.clear()
+    key.push_str(PAIR)
+    key.push_bytes(left)
+    key.push_byte(' ')
+    key.push_bytes(right)
+}
+
+/// Like `count_words`, for a short text whose neighbouring words also count as pairs.
+fn count_phrase(mut fresh: Fresh, id: u32, mut doc: Doc, field: u32, text: str) {
+    count_words(mut fresh, id, mut doc, field, text)
+    let word = std.mem.take(mut fresh.word)
+    pairs(text, mut word) { left, right =>
+        put_pair(mut fresh.key, left, right)
+        fresh.add_once(Post { doc: id, note: 0 })
+    }
+    fresh.word = word
+}
+
+/// Counts one `asked_as` line, and notes which words stand in it.
+fn count_line(mut fresh: Fresh, id: u32, mut doc: Doc, text: str) {
+    count_phrase(mut fresh, id, mut doc, ASKED_AS, text)
+    let line = Post { doc: id, note: doc.asked.len().to_u32() }
+    // Parts of a camelCase word count here, so that many words joined to one are no short line.
+    let length: u32 = 0
+    let word = std.mem.take(mut fresh.word)
+    words(text, mut word) { w, _ =>
+        length += 1
+        fresh.key.clear()
+        fresh.key.push_str(LINE)
+        fresh.key.push_bytes(w)
+        fresh.add_once(line)
+    }
+    fresh.word = word
+    doc.asked.push(length)
+}
+
+/// The last part of a path, without `.md`.
+fn file_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    let to = if path.ends_with(".md") { path.len() - 3 } else { path.len() }
+    path[from..to].clone()
+}
+
+/// Reads one note into `fresh`. A note with bad frontmatter is still searchable by its whole text.
+pub fn read_doc(mut fresh: Fresh, id: u32, file: FileStat, digest: str, text: str) -> Doc {
+    let doc = Doc {
+        path: file.path.clone(), size: file.size, mtime: file.mtime, digest: digest.clone(),
+        kind: "", status: "", trust: UNVERIFIED, title: "", description: "", stale_after: "", target: "",
+        applies_to: [], links: [], lengths: [0, 0, 0, 0, 0, 0, 0, 0], asked: [],
+    }
+    // The file name is a second title: people and links use it, often with words that the title says differently.
+    count_words(mut fresh, id, mut doc, FILE_NAME, file_name(file.path))
+    let .Ok(page) = try read_page(text) else {
+        count_words(mut fresh, id, mut doc, BODY, text)
+        // A note without a header still links to others.
+        if (try read_any(text, false)) is .Ok(plain) { doc.links = local_links(file.path, plain, outline(text)) }
+        return doc
+    }
+    doc.kind = page.kind.clone()
+    doc.status = page.status.clone()
+    doc.trust = page.trust.clone()
+    doc.title = page.title.clone()
+    doc.description = page.description.clone()
+    doc.stale_after = page.stale_after.clone()
+    doc.target = page.suggested_to.clone()
+    doc.applies_to = page.applies_to.clone()
+    count_phrase(mut fresh, id, mut doc, TITLE, page.title)
+    count_phrase(mut fresh, id, mut doc, DESCRIPTION, page.description)
+    if page.data.get_view("tags") is .Some(tags) {
+        for i in 0..tags.len() {
+            if tags.at_view(i) is .Some(tag) { count_words(mut fresh, id, mut doc, TAG, tag.as_str() ?? "") }
+        }
+    }
+    let shape = outline(page.body)
+    for i in 0..shape.headings.len() {
+        count_phrase(mut fresh, id, mut doc, HEADING, shape.headings[i].text)
+        if page.kind == "Runbook" && shape.headings[i].text == "When to use" {
+            count_words(mut fresh, id, mut doc, WHEN_TO_USE, section_text(page.body, shape.headings, i))
+        }
+    }
+    for line in page.asked_as { count_line(mut fresh, id, mut doc, line) }
+    doc.links = local_links(if doc.target.is_empty() { file.path.clone() } else { doc.target.clone() }, page, shape)
+    count_words(mut fresh, id, mut doc, BODY, page.body)
+    doc
+}
+
+/// A search index: the notes in path order and, for each key in byte order, its entries (see `Post`).
+///
+/// File layout, all numbers little-endian: magic, xxh64 of the rest, note count, word count,
+/// byte length of the note records and of the word text, then the note records, the word table
+/// (text end, posting end), the word text and the postings.
+pub struct Index {
+    docs: Vec<Doc>,
+    data: Vec<u8>,
+    n_words: u64,
+    table: u64,
+    text: u64,
+    posts: u64,
+}
+
+/// "BLWIKI" and the version of the format. Raise it with every change of what the file holds or means.
+const MAGIC: u64 = 0x3630_494B_4957_4C42
+const HEAD: u64 = 48
+
+@derive(Copy)
+pub struct BadIndex {}
+
+pub fn Index.empty() -> Index { Index { docs: [], data: [], n_words: 0, table: 0, text: 0, posts: 0 } }
+
+fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+/// The same 64 bits as the other integer type.
+fn unsigned(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { std.u64.MAX - (-(n + 1)).to_u64() } }
+fn signed(n: u64) -> i64 { if n <= std.i64.MAX.to_u64() { n.to_i64() } else { -(std.u64.MAX - n).to_i64() - 1 } }
+
+@derive(Copy)
+struct Reader { at: u64 }
+
+fn put_list(mut out: std.bytes.Bytes, all: Vec<str>) {
+    out.push_u32_le(all.len().to_u32())
+    for s in all { put_text(mut out, s) }
+}
+
+fn take_list(b: [u8], mut r: Reader) -> Vec<str> fails { BadIndex } {
+    if r.at + 4 > b.len { fail BadIndex {} }
+    let n = std.bytes.load_u32_le(b, r.at).to_u64()
+    r.at += 4
+    let out: Vec<str> = []
+    for _ in 0..n { out.push(take_text(b, mut r)?) }
+    out
+}
+
+fn take_u32(b: [u8], mut r: Reader) -> u32 fails { BadIndex } {
+    if r.at + 4 > b.len { fail BadIndex {} }
+    r.at += 4
+    std.bytes.load_u32_le(b, r.at - 4)
+}
+
+fn take_u64(b: [u8], mut r: Reader) -> u64 fails { BadIndex } {
+    if r.at + 8 > b.len { fail BadIndex {} }
+    r.at += 8
+    std.bytes.load_u64_le(b, r.at - 8)
+}
+
+fn take_text(b: [u8], mut r: Reader) -> str fails { BadIndex } {
+    if r.at + 4 > b.len { fail BadIndex {} }
+    let n = std.bytes.load_u32_le(b, r.at).to_u64()
+    r.at += 4
+    if n > b.len - r.at { fail BadIndex {} }
+    r.at += n
+    let .Ok(s) = try std.text.from_utf8_slice(b[r.at - n..r.at]) else { fail BadIndex {} }
+    s
+}
+
+/// Opens index bytes. Any damage or another format version is refused, and the caller builds afresh.
+pub fn Index.decode(move data: Vec<u8>) -> Index fails { BadIndex } {
+    let docs: Vec<Doc> = []
+    let n_words: u64 = 0
+    let table: u64 = 0
+    let text: u64 = 0
+    let posts: u64 = 0
+    {
+        let b = data.view_of()
+        if b.len < HEAD || std.bytes.load_u64_le(b, 0) != MAGIC { fail BadIndex {} }
+        if std.bytes.load_u64_le(b, 8) != std.hash.xxh64(b[16..], 0) { fail BadIndex {} }
+        let n_docs = std.bytes.load_u64_le(b, 16)
+        n_words = std.bytes.load_u64_le(b, 24)
+        table = HEAD + std.bytes.load_u64_le(b, 32)
+        text = table + n_words * 8
+        posts = text + std.bytes.load_u64_le(b, 40)
+        if posts > b.len { fail BadIndex {} }
+        let r = Reader { at: HEAD }
+        docs = Vec.with_capacity(n_docs)
+        for _ in 0..n_docs {
+            let size = take_u64(b, mut r)?
+            let mtime = signed(take_u64(b, mut r)?)
+            let lengths: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            for f in 0..FIELDS { lengths[f] = take_u32(b, mut r)? }
+            let asked: Vec<u32> = []
+            for _ in 0..take_u32(b, mut r)? { asked.push(take_u32(b, mut r)?) }
+            docs.push(Doc {
+                path: take_text(b, mut r)?, size, mtime, digest: take_text(b, mut r)?, kind: take_text(b, mut r)?,
+                status: take_text(b, mut r)?, trust: take_text(b, mut r)?, title: take_text(b, mut r)?,
+                description: take_text(b, mut r)?, stale_after: take_text(b, mut r)?, target: take_text(b, mut r)?,
+                applies_to: take_list(b, mut r)?, links: take_list(b, mut r)?, lengths, asked,
+            })
+        }
+    }
+    Index { docs, data, n_words, table, text, posts }
+}
+
+/// End offsets of word `i - 1`: its text and its postings.
+fn Index.text_end(x: Index, i: u64) -> u64 {
+    if i == 0 { 0 } else { std.bytes.load_u32_le(x.data, x.table + (i - 1) * 8).to_u64() }
+}
+fn Index.post_end(x: Index, i: u64) -> u64 {
+    if i == 0 { 0 } else { std.bytes.load_u32_le(x.data, x.table + (i - 1) * 8 + 4).to_u64() }
+}
+
+pub fn Index.word(x: Index, i: u64) -> [u8] from { x } {
+    x.data.view_of()[x.text + x.text_end(i)..x.text + x.text_end(i + 1)]
+}
+
+/// The entries of key `i`, in path order.
+pub fn Index.each_post(x: Index, i: u64, emit: Post -> ()) {
+    for k in x.post_end(i)..x.post_end(i + 1) {
+        let at = x.posts + k * 8
+        emit(Post { doc: std.bytes.load_u32_le(x.data, at), note: std.bytes.load_u32_le(x.data, at + 4) })
+    }
+}
+
+/// The first word that is not less than `w`.
+pub fn Index.lower_bound(x: Index, w: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = x.n_words
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(x.word(mid), w) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub const GONE: u32 = 0xFFFF_FFFF
+
+/// Writes a new index from an old one and newly read notes.
+///
+/// `docs` is the complete new note list in path order. `moved[i]` is the new number of old note `i`,
+/// or `GONE`; a note in `fresh` must be `GONE` there. A fresh index is this same merge with an empty
+/// old index, so the bytes depend only on the notes and not on the edits that led to them.
+pub fn merge(old: Index, moved: Vec<u32>, docs: Vec<Doc>, fresh: Fresh) -> Vec<u8> {
+    let records = std.bytes.Bytes.new()
+    for d in docs {
+        records.push_u64_le(d.size)
+        records.push_u64_le(unsigned(d.mtime))
+        for n in d.lengths { records.push_u32_le(n) }
+        records.push_u32_le(d.asked.len().to_u32())
+        for n in d.asked { records.push_u32_le(n) }
+        put_text(mut records, d.path)
+        put_text(mut records, d.digest)
+        put_text(mut records, d.kind)
+        put_text(mut records, d.status)
+        put_text(mut records, d.trust)
+        put_text(mut records, d.title)
+        put_text(mut records, d.description)
+        put_text(mut records, d.stale_after)
+        put_text(mut records, d.target)
+        put_list(mut records, d.applies_to)
+        put_list(mut records, d.links)
+    }
+    let added = fresh.ids.keys_view()
+    let order: Vec<u64> = Vec.with_capacity(added.len)
+    for i in 0..added.len { order.push(i) }
+    order.sort_by { a, b => std.bytes.cmp(added[a], added[b]) }
+
+    let table = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    let posts = std.bytes.Bytes.with_capacity(old.data.len())
+    let n_words: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.n_words || j < order.len() {
+        let side: Ordering = if i == old.n_words { .Greater } else if j == order.len() { .Less }
+            else { std.bytes.cmp(old.word(i), added[order[j]]) }
+        let before = posts.len()
+        let k: u64 = 0
+        if !(side is .Greater) {
+            old.each_post(i) { p =>
+                let doc = moved[p.doc.to_u64()]
+                if doc != GONE {
+                    if side is .Equal {
+                        let more = fresh.posts[order[j]].view_of()
+                        while k < more.len && more[k].doc < doc {
+                            posts.push_u32_le(more[k].doc)
+                            posts.push_u32_le(more[k].note)
+                            k += 1
+                        }
+                    }
+                    posts.push_u32_le(doc)
+                    posts.push_u32_le(p.note)
+                }
+            }
+        }
+        if !(side is .Less) {
+            let more = fresh.posts[order[j]].view_of()
+            while k < more.len {
+                posts.push_u32_le(more[k].doc)
+                posts.push_u32_le(more[k].note)
+                k += 1
+            }
+        }
+        if posts.len() > before {
+            if side is .Greater { text.push_bytes(added[order[j]]) } else { text.push_bytes(old.word(i)) }
+            table.push_u32_le(text.len().to_u32())
+            table.push_u32_le((posts.len() / 8).to_u32())
+            n_words += 1
+        }
+        if !(side is .Greater) { i += 1 }
+        if !(side is .Less) { j += 1 }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(HEAD + records.len() + table.len() + text.len() + posts.len())
+    out.push_u64_le(MAGIC)
+    out.push_u64_le(0)
+    out.push_u64_le(docs.len())
+    out.push_u64_le(n_words)
+    out.push_u64_le(records.len())
+    out.push_u64_le(text.len())
+    out.push_bytes(records.view_of())
+    out.push_bytes(table.view_of())
+    out.push_bytes(text.view_of())
+    out.push_bytes(posts.view_of())
+    out.put_u64_le(8, std.hash.xxh64(out.view_of()[16..], 0))
+    std.bytes.Bytes.into_vec(move out)
+}

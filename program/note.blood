@@ -1,0 +1,94 @@
+namespace wiki
+
+/// Where the frontmatter and the body of a note lie, as byte offsets.
+@derive(Copy)
+pub struct Split { yaml_from: u64, yaml_to: u64, body: u64 }
+
+fn line_end(b: [u8], at: u64) -> u64 { std.bytes.find_byte(b, at, b.len, '\n') }
+
+/// True for a line of `---` with only blanks after it.
+fn is_fence(b: [u8], from: u64, to: u64) -> bool {
+    if to < from + 3 || b[from] != '-' || b[from + 1] != '-' || b[from + 2] != '-' { return false }
+    let end = if to > from + 3 && b[to - 1] == '\r' { to - 1 } else { to }
+    for i in from + 3..end { if b[i] != ' ' && b[i] != '\t' { return false } }
+    true
+}
+
+/// Finds the frontmatter between two `---` lines at the start of the note.
+pub fn split_note(b: [u8]) -> Option<Split> {
+    let start: u64 = if b.len >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
+    let end = line_end(b, start)
+    if end >= b.len || !is_fence(b, start, end) { return .None }
+    let at = end + 1
+    let first = at
+    while at < b.len {
+        let stop = line_end(b, at)
+        if at > first && is_fence(b, at, stop) {
+            return .Some(Split { yaml_from: first, yaml_to: at, body: std.num.min(stop + 1, b.len) })
+        }
+        at = stop + 1
+    }
+    .None
+}
+
+fn yaml_value(doc: yaml.Doc, at: yaml.NodeId) -> std.json.Value fails { Problem } {
+    let id = doc.resolve(at) ?? at
+    if doc.tag(id) is .Some(tag) {
+        let name = std.text.from_utf8_lossy(tag)
+        if name == "tag:yaml.org,2002:str" || name == "!!str" { return .Str(doc.as_str(id) ?? "") }
+        fail Problem { path: "", rule: "frontmatter.yaml", message: "Tag is not supported: $name" }
+    }
+    match doc.kind(id) {
+        .Map => {
+            let out = std.json.object()
+            let next = doc.first_child(id)
+            while next is .Some(key) {
+                let .Some(value) = doc.next_child(id, key) else { break }
+                out.push(doc.as_str(doc.resolve(key) ?? key) ?? "", yaml_value(doc, value)?)
+                next = doc.next_child(id, value)
+            }
+            out.finish()
+        }
+        .Seq => {
+            let items: Vec<std.json.Value> = []
+            let next = doc.first_child(id)
+            while next is .Some(item) {
+                items.push(yaml_value(doc, item)?)
+                next = doc.next_child(id, item)
+            }
+            std.json.Value.List(items.items)
+        }
+        _ => {
+            if doc.is_null(id) { return .Null }
+            if doc.as_bool(id) is .Some(v) { return .Bool(v) }
+            if doc.as_i64(id) is .Some(v) { return std.json.Value.from_i64(v) }
+            if doc.as_f64(id) is .Some(v) { return std.json.Value.from_f64(v) }
+            .Str(doc.as_str(id) ?? "")
+        }
+    }
+}
+
+/// A note's frontmatter as plain data and its Markdown body.
+pub struct Note { data: std.json.Value, body: str }
+
+/// Splits and parses a note. Duplicate keys, tags and a frontmatter that is not a mapping are refused.
+pub fn parse_note(text: str) -> Note fails { Problem } {
+    let bad = Problem { path: "", rule: "frontmatter.yaml", message: "Expected YAML mapping frontmatter with plain --- delimiters" }
+    let .Some(s) = split_note(text) else { fail bad }
+    let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true }
+    match (try yaml.parse_with(text[s.yaml_from..s.yaml_to], options)) {
+        .Err(e) => fail Problem { path: "", rule: "frontmatter.yaml", message: "Invalid YAML frontmatter: ${e.msg}" },
+        .Ok(doc) => {
+            let .Some(root) = doc.root_id() else { fail bad }
+            let data = yaml_value(doc, root)?
+            if !data.is_object() { fail bad }
+            Note { data, body: text[s.body..].clone() }
+        }
+    }
+}
+
+/// A string field of the frontmatter; empty when it is absent or not a string.
+pub fn text_field(data: std.json.Value, key: str) -> str {
+    let .Some(v) = data.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}

@@ -1,0 +1,296 @@
+namespace wiki
+
+/// A search. An empty filter does not filter. Inbox, archive and deprecated pages need their switch.
+pub struct Query {
+    text: str,
+    project: str = "",
+    personal: bool = false,
+    kind: str = "",
+    status: str = "",
+    archive: bool = false,
+    inbox: bool = false,
+    deprecated: bool = false,
+    limit: u64 = 20,
+}
+
+@derive(std.Json)
+pub struct Match {
+    path: str,
+    @std.Json(rename: "type") kind: str,
+    title: str,
+    description: str,
+    status: str,
+    trust: str,
+    notes: Vec<str>,
+    score: f64,
+    excerpt: str,
+    digest: str,
+}
+
+/// How many matching pages the search did not rank, by the switch that brings them in.
+@derive(std.Json, Copy, Eq)
+pub struct LeftOut { deprecated: u64 = 0, inbox: u64 = 0, archive: u64 = 0 }
+
+/// `total` is the number of ranked pages that hold a query word, so a list cut by `--limit` is visible.
+@derive(std.Json)
+pub struct Found { total: u64, searched: u64, left_out: LeftOut, matches: Vec<Match>, omitted: Vec<Problem> }
+
+/// A ranked page: its number in the index and its score.
+@derive(Copy)
+pub struct Hit { doc: u64, score: f64 }
+
+pub struct Ranked { searched: u64, left_out: LeftOut, hits: Vec<Hit> }
+
+/// What one word of a field counts, in the order of the fields in `index`.
+const WEIGHTS: [f64; 8] = [4.0, 8.0, 4.0, 4.0, 3.0, 7.0, 1.0, 1.0]
+/// How much a field that is longer than the average lowers the count of its words. A file name has no such effect.
+const B: f64 = 0.75
+const K1: f64 = 3.0
+/// A word with the same stem, or a longer word that starts with the query word, counts this much of a full match.
+const VARIANT: f64 = 0.5
+const MIN_PREFIX: u64 = 4
+/// The weight of the best `asked_as` line of a page, and the number of words at which its length has no effect.
+const LINE_WEIGHT: f64 = 2.0
+const LINE_WORDS: f64 = 8.0
+
+@derive(Copy, Eq)
+enum Class { Open, Deprecated, Inbox, Archive }
+
+fn same_word(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// Which switch a page needs, or `Open` when it needs none or has it.
+fn class_of(d: Doc, q: Query) -> Class {
+    match area_of(d.path) {
+        .Archive => if q.archive { .Open } else { .Archive },
+        .Inbox => if q.inbox { .Open } else { .Inbox },
+        _ => if d.status == "deprecated" && !q.deprecated && !same_word(q.status, "deprecated") { .Deprecated } else { .Open },
+    }
+}
+
+fn passes(d: Doc, q: Query) -> bool {
+    let place = if d.target.is_empty() { d.path.clone() } else { d.target.clone() }
+    if !q.project.is_empty() && project_of(place) != q.project { return false }
+    if q.personal && !(place.starts_with("personal/") || place.starts_with("archive/personal/")) { return false }
+    if !q.kind.is_empty() && !same_word(d.kind, q.kind) { return false }
+    // A page without a status is stable, as everywhere else.
+    q.status.is_empty() || same_word(if d.status.is_empty() { "stable" } else { d.status.clone() }, q.status)
+}
+
+fn starts_with(word: [u8], prefix: [u8]) -> bool { word.len >= prefix.len && word[0..prefix.len] == prefix }
+
+/// Calls `emit(key, factor)` for the query word and each variant of it among the keys that start with `mark`.
+/// All of them share their first three bytes, so one short part of the index is read.
+fn Index.each_variant(x: Index, mark: str, word: [u8], emit: (u64, f64) -> ()) {
+    let root = std.bytes.Bytes.new()
+    let other = std.bytes.Bytes.new()
+    stem(word, mut root)
+    let start = std.bytes.Bytes.new()
+    start.push_str(mark)
+    start.push_bytes(word[0..std.num.min(word.len, 3)])
+    let at = x.lower_bound(start)
+    while at < x.n_words && starts_with(x.word(at), start) {
+        let found = x.word(at)[mark.len()..]
+        if found == word { emit(at, 1.0) }
+        else if word.len >= MIN_PREFIX && starts_with(found, word) { emit(at, VARIANT) }
+        else {
+            stem(found, mut other)
+            if other.view_of() == root.view_of() { emit(at, VARIANT) }
+        }
+        at += 1
+    }
+}
+
+/// `open` pages need no switch. `live` pages are those of them that pass the filters; only they are ranked.
+struct Pages { open: Vec<bool>, live: Vec<bool>, n_open: u64, n_live: u64 }
+
+fn rarity(pages: u64, holding: u64) -> f64 { std.f64.log1p(((pages - holding).to_f64() + 0.5) / (holding.to_f64() + 0.5)) }
+
+/// How rare something is that the pages in `held` hold: half among the live pages, half among all open ones.
+/// Zero when no live page holds it.
+fn Pages.idf(p: Pages, held: Vec<bool>) -> f64 {
+    let open: u64 = 0
+    let live: u64 = 0
+    for i in 0..held.len() {
+        if held[i] && p.open[i] { open += 1 }
+        if held[i] && p.live[i] { live += 1 }
+    }
+    if live == 0 { 0.0 } else { 0.5 * rarity(p.n_live, live) + 0.5 * rarity(p.n_open, open) }
+}
+
+/// What one word counts in each field of each live page: the weight of the field, less in a field that is longer
+/// than the average of the live pages.
+fn gains(x: Index, pages: Pages) -> Vec<f64> {
+    let total: Vec<u64> = Vec.filled(FIELDS, 0)
+    for i in 0..x.docs.len() {
+        if pages.live[i] { for f in 0..FIELDS { total[f] += x.docs[i].lengths[f].to_u64() } }
+    }
+    let out: Vec<f64> = Vec.filled(x.docs.len() * FIELDS, 0.0)
+    for i in 0..x.docs.len() {
+        if !pages.live[i] { continue }
+        for f in 0..FIELDS {
+            let length = x.docs[i].lengths[f].to_f64()
+            if length == 0.0 { continue }
+            let mean = total[f].to_f64() / pages.n_live.to_f64()
+            let b = if f == 0 { 0.0 } else { B }
+            out[i * FIELDS + f] = WEIGHTS[f] / (1.0 - b + b * length / mean)
+        }
+    }
+    out
+}
+
+/// The best of the `asked_as` lines of one page, from the sum of each line and its number of words. Only one line
+/// counts here, and a long line counts less. The other lines still add their pairs, and their words as a field.
+fn best_asked(sums: [f64], words: Vec<u32>) -> f64 {
+    let best: f64 = 0.0
+    for k in 0..words.len() { best = std.f64.max(best, sums[k] / (0.5 + 0.5 * words[k].to_f64() / LINE_WORDS)) }
+    best
+}
+
+/// BM25 by field (BM25F) over the live pages, plus the best `asked_as` line of each page, plus the pairs of
+/// query words that stand side by side in it. The README tells the rules under "Ranking".
+pub fn rank(x: Index, q: Query) -> Ranked {
+    let n = x.docs.len()
+    let class: Vec<Class> = Vec.with_capacity(n)
+    let pages = Pages { open: Vec.filled(n, false), live: Vec.filled(n, false), n_open: 0, n_live: 0 }
+    // The `asked_as` lines of all pages in one row: line k of page i has the number first_line[i] + k.
+    let first_line: Vec<u64> = Vec.with_capacity(n)
+    let n_lines: u64 = 0
+    for i in 0..n {
+        class.push(class_of(x.docs[i], q))
+        if class[i] is .Open {
+            pages.open[i] = true
+            pages.n_open += 1
+            if passes(x.docs[i], q) { pages.live[i] = true; pages.n_live += 1 }
+        }
+        first_line.push(n_lines)
+        n_lines += x.docs[i].asked.len()
+    }
+    let gain = gains(x, pages)
+    let scores: Vec<f64> = Vec.filled(n, 0.0)
+    let hit: Vec<bool> = Vec.filled(n, false)
+    let line_sums: Vec<f64> = Vec.filled(n_lines, 0.0)
+    let query = query_words(q.text)
+    for word in query {
+        let tf: Vec<f64> = Vec.filled(n, 0.0)
+        let held: Vec<bool> = Vec.filled(n, false)
+        x.each_variant("", word) { key, factor =>
+            x.each_post(key) { p =>
+                let i = p.doc.to_u64()
+                held[i] = true
+                hit[i] = true
+                tf[i] += factor * (p.note.to_u64() / FIELDS).to_f64() * gain[i * FIELDS + p.note.to_u64() % FIELDS]
+            }
+        }
+        let idf = pages.idf(held)
+        if idf == 0.0 { continue }
+        for i in 0..n { if tf[i] > 0.0 { scores[i] += idf * tf[i] * (K1 + 1.0) / (tf[i] + K1) } }
+        let in_line: Vec<f64> = Vec.filled(n_lines, 0.0)
+        x.each_variant(LINE, word) { key, factor =>
+            x.each_post(key) { p => in_line[first_line[p.doc.to_u64()] + p.note.to_u64()] += factor }
+        }
+        for k in 0..n_lines { line_sums[k] += idf * std.f64.min(1.0, in_line[k]) }
+    }
+    for i in 0..n {
+        if pages.live[i] { scores[i] += LINE_WEIGHT * best_asked(line_sums.view_of()[first_line[i]..], x.docs[i].asked) }
+    }
+    let done: Vec<Vec<u8>> = []
+    let key = std.bytes.Bytes.new()
+    let w = std.bytes.Bytes.new()
+    pairs(q.text, mut w) { left, right =>
+        put_pair(mut key, left, right)
+        let pair = key.view_of().to_vec()
+        let at = x.lower_bound(pair)
+        if query.contains(left.to_vec()) && query.contains(right.to_vec()) && !done.contains(pair) && at < x.n_words && x.word(at) == pair {
+            let held: Vec<bool> = Vec.filled(n, false)
+            x.each_post(at) { p => held[p.doc.to_u64()] = true }
+            let idf = pages.idf(held)
+            for i in 0..n { if held[i] && pages.live[i] { scores[i] += idf } }
+        }
+        done.push(pair)
+    }
+    let hits: Vec<Hit> = []
+    let left_out = LeftOut {}
+    for i in 0..n {
+        if !hit[i] || !passes(x.docs[i], q) { continue }
+        match class[i] {
+            // Smaller differences come from the order of the additions and must not decide the order of the pages.
+            .Open => hits.push(Hit { doc: i, score: std.f64.round(scores[i] * 1.0e9) / 1.0e9 }),
+            .Deprecated => { left_out.deprecated += 1 }
+            .Inbox => { left_out.inbox += 1 }
+            .Archive => { left_out.archive += 1 }
+        }
+    }
+    // Pages are numbered in path order, so equal scores come out by path.
+    hits.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else if a.doc < b.doc { .Less } else { .Greater }
+    }
+    Ranked { searched: pages.n_live, left_out, hits }
+}
+
+fn holds(line: str, query: Vec<Vec<u8>>, mut w: std.bytes.Bytes) -> u64 {
+    let seen: Vec<bool> = Vec.filled(query.len(), false)
+    words(line, mut w) { word, _ =>
+        for i in 0..query.len() {
+            if starts_with(word, query[i]) && (word.len == query[i].len() || query[i].len() >= MIN_PREFIX) { seen[i] = true }
+        }
+    }
+    let n: u64 = 0
+    for s in seen { if s { n += 1 } }
+    n
+}
+
+/// The body line with the most distinct query words, without headings; at most 300 bytes.
+pub fn excerpt(body: str, query: Vec<Vec<u8>>) -> str {
+    let best = ""
+    let best_n: u64 = 0
+    let first = ""
+    let w = std.bytes.Bytes.new()
+    for raw in body.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if first.is_empty() { first = line.clone() }
+        let n = holds(line, query, mut w)
+        if n > best_n { best_n = n; best = line }
+    }
+    let line = if best_n > 0 { best } else { first }
+    if line.len() <= 300 { line } else { "${line[0..line.floor_char_boundary(300)]}…" }
+}
+
+/// Short warnings a reader needs before trusting the page.
+pub fn notes_on(d: Doc, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.kind == "Runbook" && d.status == "draft" { out.push("not run") }
+    if is_stale(d.stale_after, now) { out.push("stale since ${d.stale_after}") }
+    if d.trust == CHANGED { out.push("changed since somebody checked it") }
+    out
+}
+
+/// The title for a reader. A note without one goes by its file name.
+pub fn shown_title(d: Doc) -> str { if d.title.is_empty() { slug_of(d.path) } else { d.title.clone() } }
+
+/// Ranks, then reads each shown page again. A page that changed since the sync is left out and named.
+pub fn find(root: str, x: Index, q: Query) -> Found needs { std.sys.Fs, std.sys.Clock } {
+    let ranked = rank(x, q)
+    let out = Found { total: ranked.hits.len(), searched: ranked.searched, left_out: ranked.left_out, matches: [], omitted: [] }
+    let query = query_words(q.text)
+    let now = std.sys.Clock.wall().ns
+    for h in ranked.hits {
+        if out.matches.len() == q.limit { break }
+        let d = x.docs[h.doc].clone()
+        let bytes = (try std.sys.Fs.read("$root/${d.path}")).ok() ?? []
+        let text = (try std.text.from_utf8_slice(bytes)).ok() ?? ""
+        if digest(bytes) != d.digest {
+            out.omitted.push(Problem { path: d.path, rule: "page.changed", message: "Changed after the sync; search again", level: "warning" })
+            continue
+        }
+        let from = match split_note(text) { .Some(s) => s.body, .None => 0 }
+        let notes = notes_on(d, now)
+        if merge_mark(text) is .Some(_) { notes.push(UNMERGED.clone()) }
+        out.matches.push(Match {
+            notes, path: d.path, kind: d.kind, title: shown_title(d), description: d.description,
+            status: d.status, trust: d.trust, score: h.score, excerpt: excerpt(text[from..], query), digest: d.digest,
+        })
+    }
+    out
+}

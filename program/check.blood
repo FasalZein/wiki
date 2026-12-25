@@ -1,0 +1,304 @@
+namespace wiki
+
+fn warning(path: str, rule: str, message: str) -> Problem {
+    Problem { path: path.clone(), rule: rule.clone(), message: message.clone(), level: "warning" }
+}
+fn broken(path: str, rule: str, message: str) -> Problem { Problem { path: path.clone(), rule: rule.clone(), message: message.clone() } }
+
+const RUNBOOK: [str; 6] = ["When to use", "Before you start", "Steps", "Check", "If it fails", "Undo"]
+const MOVED: str = "Moved to the repository"
+
+fn check_runbook(path: str, page: Page, shape: Outline, mut out: Vec<Problem>) {
+    let have: Vec<str> = []
+    let moved = false
+    for h in shape.headings {
+        if h.level != 2 { continue }
+        if h.text == MOVED { moved = true }
+        for want in RUNBOOK { if h.text == want { have.push(h.text.clone()) } }
+    }
+    if moved {
+        if !have.contains("When to use") { out.push(broken(path, "runbook.headings", "A moved runbook still needs \"## When to use\"")) }
+        return
+    }
+    let same = have.len() == RUNBOOK.len()
+    for i in 0..RUNBOOK.len() { if same && have[i] != RUNBOOK[i] { same = false } }
+    if !same { out.push(broken(path, "runbook.headings", "Needs these level-2 headings once each, in this order: When to use, Before you start, Steps, Check, If it fails, Undo")) }
+    if page.trust == UNVERIFIED && page.status != "draft" && page.status != "deprecated" { out.push(broken(path, "runbook.unverified", "A runbook without a \"verified\" entry must have status draft")) }
+}
+
+/// The first line of an unresolved merge: Git wrote both texts into the file, one after the other.
+pub fn merge_mark(text: str) -> Option<u64> {
+    let from: u64 = 0
+    let half = false
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        if line.starts_with("<<<<<<< ") { from = n; half = false }
+        else if from > 0 && line.trim_end() == "=======" { half = true }
+        else if half && line.starts_with(">>>>>>> ") { return .Some(from) }
+    }
+    .None
+}
+
+fn check_merge(path: str, text: str) -> Vec<Problem> {
+    match merge_mark(text) {
+        .Some(line) => [broken(path, "git.conflict", "Line $line starts two versions that Git could not merge. Keep one text and remove the lines with <<<<<<<, ======= and >>>>>>>")],
+        .None => [],
+    }
+}
+
+/// The rules for the header and the text of one page, without a look at other pages. `at` is the place
+/// the page is meant for, `path` the file it is in now; they differ only for a suggestion.
+pub fn check_page(path: str, at: str, page: Page, shape: Outline, strict: bool) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    let area = area_of(at)
+    let fault = path_fault(at)
+    if !fault.is_empty() { out.push(broken(path, "page.path", "$fault: $at")) }
+    if area is .Inbox || area is .Archive { out.push(broken(path, "page.place", "Pages do not go into inbox/ or archive/ directly")) }
+    for t in [("verified.at", page.verified.at.clone()), ("stale_after", page.stale_after.clone())] {
+        if !t.1.is_empty() && time_of(t.1) is .None { out.push(broken(path, "header.time", "${t.0} is not a date like 2026-12-25 or 2026-12-25T10:00:00Z")) }
+    }
+    if page.data.get_view("verified") is .Some(_) {
+        if page.verified.by.is_empty() || page.verified.at.is_empty() { out.push(broken(path, "header.verified", "verified needs \"by\" and \"at\"")) }
+    }
+    for s in page.sources { if read_header_link(at, s) is .Bad(why) { out.push(broken(path, "source.bad", "$why: $s")) } }
+    if read_header_link(at, page.superseded_by) is .Bad(why) { out.push(broken(path, "header.superseded", "$why: ${page.superseded_by}")) }
+    for p in page.applies_to {
+        if pattern_parts(p) is .None { out.push(broken(path, "header.applies_to", "Write repository:path, with only *, ** and ? as wildcards: \"$p\"")) }
+    }
+    if page.data.get_view("asked_as") is .Some(all) {
+        if !all.is_array() || page.asked_as.len() < all.len() {
+            out.push(broken(path, "header.asked_as", "asked_as must be a list of texts. Put quotes around a line with a colon, and around a number"))
+        }
+    }
+    for url in shape.links {
+        if read_link(at, url) is .Bad(why) { out.push(broken(path, "link.bad", "$why: $url")) }
+    }
+    if strict { check_strict(path, at, page, shape, mut out) }
+    // Other programs have link forms of their own. They lead nowhere here, but they lose nothing.
+    else { for p in mut out { if p.rule == "link.bad" || p.rule == "source.bad" { p.level = "warning" } } }
+    out
+}
+
+/// Names that only lists have under the strict rules.
+fn is_list_name(path: str) -> bool {
+    let name = std.text.ascii_lower_str(slug_of(path))
+    name == "index" || name == "log"
+}
+
+/// The rules that a wiki can switch off: a full header, the fixed folders, and the form of a runbook.
+fn check_strict(path: str, at: str, page: Page, shape: Outline, mut out: Vec<Problem>) {
+    let area = area_of(at)
+    if area is .Other {
+        out.push(broken(path, "page.place", "Pages lie flat in projects/<project>/, topics/, personal/ or sources/"))
+    } else if is_list_name(at) || (!(area is .Source) && !safe_name(slug_of(at))) {
+        out.push(broken(path, "page.name", "Use lowercase letters, digits and single hyphens in the file name"))
+    }
+    if !is_type(page.kind) { out.push(broken(path, "header.type", "type must be Project, Topic, Decision, Runbook, Lesson or Source, not \"${page.kind}\"")) }
+    if page.title.trim().is_empty() { out.push(broken(path, "header.title", "title is missing")) }
+    if page.description.trim().is_empty() { out.push(broken(path, "header.description", "description is missing")) }
+    let length: u64 = 0
+    for _ in page.description.chars() { length += 1 }
+    if length > 220 { out.push(broken(path, "header.description", "description has $length characters; the limit is 220")) }
+    // Without the two keys a page is stable, and nobody is named.
+    if page.data.get_view("status") is .Some(_) && !(page.status == "draft" || page.status == "stable" || page.status == "deprecated") {
+        out.push(broken(path, "header.status", "status must be draft, stable or deprecated"))
+    }
+    if page.data.get_view("generated") is .Some(_) {
+        if page.generated.by.is_empty() || time_of(page.generated.at) is .None { out.push(broken(path, "header.generated", "generated needs \"by\", and \"at\" as a date like 2026-12-25T10:00:00Z")) }
+    }
+    let hub = "projects/${project_of(at)}/${project_of(at)}.md"
+    if area is .Project && (page.kind == "Project") != (at == hub) {
+        out.push(broken(path, "page.hub", "Only $hub has the type Project, and it must have it"))
+    }
+    if page.kind != "Project" && page.sources.is_empty() { out.push(broken(path, "header.sources", "sources is missing")) }
+    for s in page.sources { if s.trim().is_empty() { out.push(broken(path, "header.sources", "A source has no \"resource\"")) } }
+    if !page.superseded_by.is_empty() && page.status != "deprecated" { out.push(broken(path, "header.superseded", "superseded_by is only for deprecated pages")) }
+    for l in shape.wikilinks { out.push(broken(path, "link.wikilink", "Use a normal Markdown link instead of $l")) }
+    if page.kind == "Runbook" { check_runbook(path, page, shape, mut out) }
+}
+
+const MOST_ASKED: u64 = 8
+
+/// What makes a page worse but is no reason to refuse it.
+pub fn advise(path: str, page: Page) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if page.asked_as.len() > MOST_ASKED { out.push(warning(path, "header.asked_as", "asked_as has ${page.asked_as.len()} lines; more than $MOST_ASKED make the page a hit for too much. Keep the most likely ones")) }
+    if !page.outdated.is_empty() { out.push(warning(path, "header.outdated", "The text changed after ${page.outdated} checked it, so that check no longer counts")) }
+    out
+}
+
+/// True for a list that the program makes here, also when nobody made it yet, as in a fresh copy of the vault.
+fn makes_list(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if path == "index.md" || path == "runbooks.md" { return true }
+    path.ends_with("/index.md") && area_of(path) is .Project && inspect(root, "projects/${project_of(path)}") is .Dir
+}
+
+/// The rules that need the vault: links and sources that lead nowhere, and the link to the hub.
+pub fn check_targets(root: str, path: str, at: str, page: Page, shape: Outline, strict: bool, mut history: History) -> Vec<Problem> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<Problem> = []
+    let hub = "projects/${project_of(at)}/${project_of(at)}.md"
+    let to_hub = at == hub || !(area_of(at) is .Project)
+    for url in shape.links {
+        if read_link(at, url) is .Local(target) {
+            if target == hub { to_hub = true }
+            if target == at || target.is_empty() { continue }
+            let there = inspect(root, target)
+            if there is .Missing { if !makes_list(root, target) { out.push(broken(path, "link.missing", "No file at $target")) } }
+            else if !(there is .File || there is .Dir) { out.push(broken(path, "link.bad", "Target is not a regular file: $target")) }
+        }
+    }
+    for s in page.sources {
+        match read_header_link(at, s) {
+            .Local(target) => { if !(inspect(root, target) is .File) { out.push(broken(path, "source.missing", "No file at $target")) } }
+            .Old(old) => match history.holds(root, old) {
+                .Some(true) => {}
+                .Some(false) => out.push(broken(path, "source.missing", "Commit ${old.commit} has no ${old.path}")),
+                .None => out.push(warning(path, "source.unchecked", "Git cannot read commit ${old.commit} in the vault, so nobody checked $s")),
+            },
+            _ => {}
+        }
+    }
+    let next = header_path(at, page.superseded_by)
+    if !next.is_empty() && !(inspect(root, next) is .File) { out.push(broken(path, "header.superseded", "No page at $next")) }
+    if !strict { for p in mut out { p.level = "warning" } }
+    else if !to_hub { out.push(broken(path, "link.hub", "The text needs a link to the project page $hub")) }
+    out
+}
+
+pub fn check_secrets(path: str, text: str) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for s in find_secrets(text) { out.push(broken(path, "secret", "Line ${s.line} looks like it holds a secret (${s.name})")) }
+    out
+}
+
+/// The result of `check`. `skipped` names what was not looked at.
+@derive(std.Json)
+pub struct CheckReport { pages: u64, archived: u64, errors: u64, warnings: u64, problems: Vec<Problem>, skipped: Vec<str> }
+
+struct Live { path: str, kind: str, title: str, scope: str, words: Set<str>, applies_to: Vec<str>, since: str }
+
+fn title_words(page: Page) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let w = std.bytes.Bytes.new()
+    words("${page.title} ${page.description}", mut w) { word, whole => if whole { let _ = out.insert(std.text.from_utf8_lossy(word)) } }
+    out
+}
+
+/// True when two pages share at least 70 percent of the words in their title and description.
+fn alike(a: Set<str>, b: Set<str>) -> bool {
+    let small = std.num.min(a.len(), b.len())
+    if small < 4 || small * 10 < std.num.max(a.len(), b.len()) * 7 { return false }
+    let both: u64 = 0
+    for w in a.items_view() { if b.contains(w) { both += 1 } }
+    let all = a.len() + b.len() - both
+    both * 10 >= all * 7
+}
+
+/// Asks Git whether a file that the page describes changed after the page was last checked.
+fn changed_since(repo: str, pattern: str, since: str) -> Option<bool> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", repo.clone(), "log", "-1", "--format=%h", "--since=$since", "--", ":(top,glob)$pattern", ":(top,glob)$pattern/**"] { std.sys.arg(mut cmd, a) }
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match done { .Some(o) => .Some(!o.stdout.trim().is_empty()), .None => .None }
+}
+
+/// Reads and checks the whole vault. It uses the index only for the generated files.
+/// `repos` maps repository names to checkouts, for the pages with `applies_to`.
+pub fn check(root: str, x: Index, strict: bool, repos: Map<str, str>, now: i64) -> CheckReport
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let found = scan(root)?
+    let out = std.mem.take(mut found.problems)
+    let live: Vec<Live> = []
+    let linked: Set<str> = Set.new()
+    let archived: u64 = 0
+    let history = History.new()
+    for f in found.pages {
+        let bytes: Vec<u8> = []
+        match (try std.sys.Fs.read("$root/${f.path}")) {
+            .Ok(b) => { bytes = b }
+            .Err(e) => { out.push(broken(f.path, "path.unreadable", "${e.kind}")); continue }
+        }
+        let .Ok(text) = try std.text.from_utf8(bytes) else { out.push(broken(f.path, "page.utf8", "Page is not valid UTF-8")); continue }
+        for p in check_secrets(f.path, text) { out.push(p.clone()) }
+        for p in check_merge(f.path, text) { out.push(p.clone()) }
+        let area = area_of(f.path)
+        // Old records keep their old format and their old links.
+        if area is .Archive { archived += 1; continue }
+        if strict && is_list_name(f.path) {
+            out.push(warning(f.path, "index.unused", "The program does not renew this list, so it can be out of date. Move what is worth keeping to a page and remove the file"))
+            continue
+        }
+        match (try read_any(text, strict)) {
+            .Err(p) => out.push(broken(f.path, "header.yaml", p.message)),
+            .Ok(page) => {
+                let at = f.path.clone()
+                if area is .Inbox {
+                    if page.suggested_to.is_empty() {
+                        let level = if strict { "error" } else { "warning" }
+                        out.push(Problem { path: f.path.clone(), rule: "inbox.target", message: "This is no suggestion, and a search leaves out what lies in inbox/. Move it to another folder, or use \"suggest\"", level })
+                        continue
+                    }
+                    at = page.suggested_to.clone()
+                }
+                let shape = outline(page.body)
+                for p in check_page(f.path, at, page, shape, strict) { out.push(p.clone()) }
+                for p in advise(f.path, page) { out.push(p.clone()) }
+                for p in check_targets(root, f.path, at, page, shape, strict, mut history) { out.push(p.clone()) }
+                if area is .Inbox { continue }
+                if is_stale(page.stale_after, now) { out.push(warning(f.path, "page.stale", "Needs a new check since ${page.stale_after}")) }
+                for l in local_links(f.path, page, shape) { if l != f.path { linked.insert(l.clone()) } }
+                if page.status == "deprecated" { continue }
+                let since = if page.verified.at.is_empty() { page.generated.at.clone() } else { page.verified.at.clone() }
+                live.push(Live { path: f.path.clone(), kind: page.kind.clone(), title: page.title.clone(), scope: if area is .Project { project_of(f.path) } else { "" },
+                    words: title_words(page), applies_to: page.applies_to.clone(), since })
+            }
+        }
+    }
+    let hubs: Set<str> = Set.new()
+    for p in found.pages { if area_of(p.path) is .Project && slug_of(p.path) == project_of(p.path) { hubs.insert(project_of(p.path)) } }
+    for name in project_names(found.dirs) {
+        if strict && !hubs.contains(name) { out.push(broken("projects/$name", "page.hub", "The project has no page projects/$name/$name.md")) }
+    }
+    let titles: Map<str, str> = Map.new()
+    let skipped: Vec<str> = []
+    for i in 0..live.len() {
+        if strict {
+            let key = "${live[i].scope}\n${std.text.lower(live[i].title.trim())}"
+            if titles.get_view(key) is .Some(other) { out.push(broken(live[i].path, "title.duplicate", "Same title as $other")) }
+            else { titles.insert(key, live[i].path.clone()) }
+            if live[i].kind != "Project" && !linked.contains(live[i].path) { out.push(warning(live[i].path, "link.orphan", "No page links here")) }
+            for k in i + 1..live.len() {
+                if alike(live[i].words, live[k].words) { out.push(warning(live[k].path, "page.similar", "Title and description are close to ${live[i].path}")) }
+            }
+        }
+        for text in live[i].applies_to {
+            let .Some(p) = pattern_parts(text) else { continue }
+            let .Some(checkout) = repos.get_view(p.repo) else {
+                let note = "applies_to of repository ${p.repo}: no --repo ${p.repo}=<checkout>"
+                if !skipped.contains(note) { skipped.push(note) }
+                continue
+            }
+            match changed_since(checkout, p.path, live[i].since) {
+                .Some(true) => out.push(warning(live[i].path, "code.changed", "$text changed after ${live[i].since}")),
+                .Some(false) => {}
+                .None => skipped.push("$text: git failed in $checkout"),
+            }
+        }
+    }
+    for f in stale_files(root, found.dirs, x.docs) { out.push(warning(f, "index.stale", "This list is missing or old. \"index\" writes it again, and so does every change")) }
+    for f in listed_in_git(root, found.dirs, x.docs) { out.push(warning(f, "index.tracked", "Git keeps this list, so two people who add pages get a merge conflict. Run: git rm --cached $f, and add it to .gitignore")) }
+    for f in handmade_files(root, found.dirs, x.docs) { out.push(warning(f, "index.handmade", HANDMADE)) }
+    let ours: Set<str> = Set.new()
+    for f in generated_files(found.dirs, x.docs) { ours.insert(f.0.clone()) }
+    for f in found.lists {
+        if !ours.contains(f) && !f.starts_with("archive/") { out.push(warning(f, "index.unused", "The program does not renew this list, so it can be out of date. Move what is worth keeping to a page and remove the file")) }
+    }
+    out.sort_by { a, b =>
+        let by_path = std.text.cmp(a.path, b.path)
+        if by_path is .Equal { std.text.cmp(a.rule, b.rule) } else { by_path }
+    }
+    let errors: u64 = 0
+    for p in out { if p.level == "error" { errors += 1 } }
+    CheckReport { pages: found.pages.len() - archived, archived, errors, warnings: out.len() - errors, problems: out, skipped }
+}

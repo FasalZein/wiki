@@ -1,0 +1,151 @@
+namespace wiki
+
+/// One Markdown page found on disk. `mtime` is in nanoseconds.
+pub struct FileStat { path: str, size: u64, mtime: i64 }
+
+/// Something wrong with one page or path. `level` is `error` or `warning`.
+@derive(std.Json, std.Eq)
+pub struct Problem { path: str, rule: str, message: str, level: str = "error" }
+
+/// Everything one walk of the vault found, each list sorted by path bytes.
+/// `temporary` are the unfinished files that a killed writer left. `lists` are the files with a name that
+/// only lists have, whoever wrote them.
+pub struct Scan { pages: Vec<FileStat>, lists: Vec<str>, dirs: Vec<str>, temporary: Vec<str>, problems: Vec<Problem> }
+
+/// Lowercase letters and digits in groups joined by single hyphens; `index` and `log` are taken.
+pub fn safe_name(s: str) -> bool {
+    if s == "index" || s == "log" || s.is_empty() { return false }
+    let dash = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '-' {
+            if dash { return false }
+            dash = true
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { dash = false }
+        else { return false }
+    }
+    !dash
+}
+
+/// The part of the vault a path lies in. `Other` is a place where the format has no page.
+@derive(Copy, Eq)
+pub enum Area { Project, Topic, Personal, Source, Inbox, Archive, Other }
+
+pub fn area_of(path: str) -> Area {
+    let parts = path.split("/")
+    let n = parts.len()
+    if n < 2 { return .Other }
+    if parts[0] == "archive" { return .Archive }
+    if parts[0] == "sources" { return .Source }
+    if parts[0] == "projects" { return if n == 3 && safe_name(parts[1]) { .Project } else { .Other } }
+    if n != 2 { return .Other }
+    if parts[0] == "topics" { return .Topic }
+    if parts[0] == "personal" { return .Personal }
+    if parts[0] == "inbox" { return .Inbox }
+    .Other
+}
+
+/// The project of a page under `projects/` or `archive/`; empty elsewhere.
+pub fn project_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() > 2 && (parts[0] == "projects" || parts[0] == "archive") { parts[1].clone() } else { "" }
+}
+
+/// The file name without `.md`.
+pub fn slug_of(path: str) -> str {
+    let parts = path.split("/")
+    let leaf = parts[parts.len() - 1].clone()
+    if leaf.ends_with(".md") { leaf[0..leaf.len() - 3].clone() } else { leaf }
+}
+
+/// Why a path cannot hold a page; empty when it can. Every page that is written passes this check, so
+/// nothing leaves the vault and nothing lands where the walk of the vault does not look.
+pub fn path_fault(path: str) -> str {
+    let parts = path.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { return "The path has an empty, \".\" or \"..\" part" }
+        let low = std.text.ascii_lower_str(part)
+        if part.starts_with(".") || skipped(low) { return "The wiki does not look into \"$part\"" }
+    }
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == '\\' { return "The path has a backslash or a control character" } }
+    if !path.ends_with(".md") { return "The file name must end with .md" }
+    if is_generated(std.text.ascii_lower_str(path)) { return "This name is taken by the generated files" }
+    ""
+}
+
+/// True for the places of the files that the program writes itself. They are never searched. An `index.md` elsewhere is a page like any other.
+pub fn is_generated(path: str) -> bool {
+    if path == "index.md" || path == "runbooks.md" { return true }
+    path.ends_with("/index.md") && area_of(path) is .Project
+}
+
+/// Folders that hold no pages: hidden ones, such as the trash and the settings of an editor, and attachments.
+fn skipped(name: str) -> bool { name.starts_with(".") || name == "node_modules" || name == "assets" }
+
+fn visit(root: str, dir: str, mut out: Scan) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(if dir.is_empty() { root.clone() } else { "$root/$dir" })?
+    for e in entries {
+        let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+        if e.kind is .File && e.name.starts_with(".") && e.name.contains(".md.blood-tmp-") { out.temporary.push(path); continue }
+        if skipped(e.name) { continue }
+        match e.kind {
+            .Dir => {
+                out.dirs.push(path.clone())
+                if (try visit(root, path, mut out)) is .Err(err) {
+                    out.problems.push(Problem { path, rule: "path.unreadable", message: "${err.kind}" })
+                }
+            }
+            .Symlink => out.problems.push(Problem { path, rule: "path.symlink", message: "Symbolic links are not followed" }),
+            .File => {
+                if is_generated(path) { out.lists.push(path); continue }
+                if !path.ends_with(".md") { continue }
+                // The state before the read: a write during the read changes it, so the next sync reads again.
+                match (try std.sys.Fs.lstat("$root/$path")) {
+                    .Ok(st) => out.pages.push(FileStat { path, size: st.len, mtime: st.modified.ns }),
+                    .Err(err) => out.problems.push(Problem { path, rule: "path.unreadable", message: "${err.kind}" }),
+                }
+            }
+            .Other => {
+                if path.ends_with(".md") { out.problems.push(Problem { path, rule: "path.kind", message: "Expected a regular Markdown file" }) }
+            }
+        }
+    }
+}
+
+/// Walks the vault. Fails only when the vault root itself cannot be listed.
+pub fn scan(root: str) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Scan { pages: [], lists: [], dirs: [], temporary: [], problems: [] }
+    visit(root, "", mut out)?
+    out.pages.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    out.lists.sort()
+    out.dirs.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// `sha256:<64 hex digits>` of the whole file.
+pub fn digest(bytes: [u8]) -> str {
+    let sum = std.crypto.sha256(bytes)
+    let out = "sha256:"
+    std.enc.push_hex_in(mut out, sum, 32, .Lower)
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Entry { Missing, Link, File, Dir, Other }
+
+/// Looks at a vault path and its folders without following a symbolic link.
+pub fn inspect(root: str, path: str) -> Entry needs { std.sys.Fs } {
+    let at = root.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        at = "$at/${parts[i]}"
+        let .Ok(st) = try std.sys.Fs.lstat(at) else { return .Missing }
+        match st.kind {
+            .Symlink => return .Link,
+            .File => return if i + 1 == parts.len() { .File } else { .Other },
+            .Dir => {}
+            .Other => return .Other,
+        }
+    }
+    .Dir
+}

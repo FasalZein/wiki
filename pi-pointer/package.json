@@ -1,0 +1,22 @@
+{
+  "name": "@wiki/pi-wiki-pointer",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Pi extension: names the wiki pages that cover a file an agent opened.",
+  "pi": { "extensions": ["./index.ts"] },
+  "scripts": {
+    "check": "tsc -p .",
+    "test": "node --test test/match.test.ts test/pi.test.ts test/skill.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@types/node": "26.6.6",
+    "typescript": "^5.4.0"
+  }
+}

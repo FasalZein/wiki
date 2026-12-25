@@ -1,0 +1,26 @@
+namespace wiki
+
+/// The file that makes a folder a wiki. Git keeps it, so a team shares one choice.
+pub const SETTINGS: str = "wiki.yaml"
+
+/// What the people of a wiki chose. `strict` asks for the full header, the fixed folders and approvals.
+/// Without it only what loses, hides or breaks text is an error.
+@derive(Copy)
+pub struct Settings { strict: bool = true }
+
+pub fn is_wiki(root: str) -> bool needs { std.sys.Fs } {
+    inspect(root, SETTINGS) is .File || inspect(root, "projects") is .Dir
+}
+
+/// Reads the settings file. A folder without one has the strict rules. A key or value that the program does
+/// not know is refused, because a slip would otherwise change the rules without a word.
+pub fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let .Some(text) = current(root, SETTINGS)? else { return Settings {} }
+    let note = parse_note("---\n$text\n---\n") catch { e => fail refuse("settings", "$SETTINGS cannot be read. ${e.message}") }
+    if note.data is .Object { keys, .. } {
+        for i in 0..keys.len() { if keys.get(i) != "rules" { fail refuse("settings", "$SETTINGS has the unknown key \"${keys.get(i)}\". It knows only \"rules\"") } }
+    }
+    let rules = text_field(note.data, "rules")
+    if rules != "strict" && rules != "simple" { fail refuse("settings", "\"rules\" in $SETTINGS must be strict or simple") }
+    Settings { strict: rules == "strict" }
+}
