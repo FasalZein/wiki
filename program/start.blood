@@ -2,9 +2,10 @@ namespace wiki
 
 // The first steps: make a folder a wiki, and make a page from a title.
 
-/// What `init` did. `export` is the line that lets every later command find the wiki.
+/// What `init` did. `why` says how it chose the rules when nobody named them. `export` is the line that chooses the
+/// wiki for a shell, and `default` the wiki that commands take without it.
 @derive(std.Json)
-pub struct Started { vault: str, rules: str, created: Vec<str>, git: bool, export: str, generated: Vec<str>, warnings: Vec<Problem> }
+pub struct Started { vault: str, rules: str, @std.Json(omit_empty: true) why: str = "", default: Default = Default { file: "", vault: "", written: false }, created: Vec<str>, git: bool, export: str, generated: Vec<str>, warnings: Vec<Problem> }
 
 fn settings_text(strict: bool) -> str { """
 # This file makes the folder a wiki. Everybody who shares the folder shares this choice.
@@ -13,7 +14,7 @@ fn settings_text(strict: bool) -> str { """
 #         links to its project. Decisions and personal pages need the owner's approval.
 # simple: any Markdown file is a page, and [[links]] are fine. Broken headers, unresolved merges and
 #         secrets are still errors.
-rules: ${if strict { "strict" } else { "simple" }}
+rules: ${rules_name(strict)}
 """ }
 
 /// The lines for `.gitignore` that are not there yet. A list that somebody wrote by hand stays in Git.
@@ -21,10 +22,14 @@ fn ignore_lines(root: str, have: str) -> Vec<str> needs { std.sys.Fs } fails { s
     let lines: Vec<str> = []
     for l in have.lines() { lines.push(l.trim()) }
     let by_hand = false
-    for f in scan(root)?.lists { if area_of(f) is .Project && is_handmade(root, f) { by_hand = true } }
+    let found = scan(root)?
+    for f in found.lists { if area_of(f) is .Project && is_handmade(root, f) { by_hand = true } }
+    // A Mac takes "/index.md" for a note named Index.md too.
+    let notes: Vec<str> = []
+    for f in found.pages { let low = std.text.ascii_lower_str(f.path); if is_generated(low) { notes.push(low.clone()); if low.starts_with("projects/") { by_hand = true } } }
     let out: Vec<str> = []
-    for l in ["/index.md", "/runbooks.md", "/projects/*/index.md", "/.wiki/"] {
-        let taken = if l.starts_with("/projects") { by_hand } else { l.ends_with(".md") && is_handmade(root, l[1..].clone()) }
+    for l in ["/index.md", "/runbooks.md", "/projects/*/index.md", "/.wiki/", ".obsidian/workspace*"] {
+        let taken = if l.starts_with("/projects") { by_hand } else { l.ends_with(".md") && (is_handmade(root, l[1..].clone()) || notes.contains(l[1..].clone())) }
         if !taken && !lines.contains(l) { out.push(l.clone()) }
     }
     out
@@ -76,28 +81,71 @@ fn start_git(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env 
     }
 }
 
+fn rules_name(strict: bool) -> str { if strict { "strict" } else { "simple" } }
+
+/// The rules for a folder when nobody names them, and why. Notes that are there already seldom have the full header.
+fn rules_for(root: str) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = scan(root)?
+    let n = found.pages.len() + found.lists.len()
+    if n == 0 { return (true, "") }
+    for f in found.pages {
+        if !(area_of(f.path) is .Project) || slug_of(f.path) != project_of(f.path) { continue }
+        let read: Option<str> = try std.sys.Fs.read_text("$root/${f.path}")
+        let .Some(text) = read else { continue }
+        // Without a settings file such a folder is a wiki with the strict rules, and its approvals must go on to count.
+        if (try read_page(text)) is .Ok(page) { if page.kind == "Project" { return (true, "The folder has project pages of a wiki with the strict rules, so it keeps them") } }
+    }
+    (false, "The folder holds ${count_of(n, "Markdown page")} already, so it gets the simple rules, which take a page as it is. For the strict ones write \"rules: strict\" in $SETTINGS, and \"wiki check\" says what the pages lack")
+}
+
+/// The command `init`: it makes a wiki, chooses its rules when `rules` is empty, and writes down the default wiki.
+/// With `replace` a wiki that exists only becomes the default.
+pub fn start_wiki(root: str, index: str, by: str, rules: str, replace: bool) -> Started needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
+    if !(inspect(root, SETTINGS) is .Missing) {
+        let have = rules_name(read_settings(root)?.strict)
+        if !replace || !(rules.is_empty() || rules == have) {
+            fail refuse("exists", "There is already a wiki in $root, with the $have rules. To change them, write \"rules: ${rules_name(have != "strict")}\" in $root/$SETTINGS, run \"wiki check\", and commit the file. \"wiki init DIR --default\" makes it the default wiki")
+        }
+        return Started { vault: root.clone(), rules: have, default: choose_default(root, true)?, created: [], git: has_git(root), export: vault_line(root), generated: [], warnings: [] }
+    }
+    let (strict, why) = if rules.is_empty() { rules_for(root)? } else { (rules == "strict", "") }
+    let out = init(Place { root: root.clone(), index: index.clone(), by: by.clone(), strict })?
+    out.why = why
+    let failed = try { out.default = choose_default(root, replace)?; "" } catch {
+        Failure { message, .. } => message.clone()
+        std.sys.IoError { path, kind } => "$path cannot be written ($kind)"
+    }
+    if !failed.is_empty() { out.warnings.push(warning("", "default.unwritten", "The wiki is there, but it is not the default wiki. $failed")) }
+    out
+}
+
 /// Makes a folder a wiki: the settings file, the ignore lines, the rule for line ends, a Git repository and the first lists. Files that
 /// are there stay as they are.
 pub fn init(p: Place) -> Started needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
-    if !(inspect(p.root, SETTINGS) is .Missing) { fail refuse("exists", "There is already a wiki in ${p.root}. Its rules are in $SETTINGS") }
+    if !(inspect(p.root, SETTINGS) is .Missing) { fail refuse("exists", "There is already a wiki in ${p.root}") }
     let after = After.new()
     let why = start_git(p.root)
     if !why.is_empty() { after.warnings.push(warning("", "git.none", why)) }
-    let out = Started { vault: p.root.clone(), rules: if p.strict { "strict" } else { "simple" }, created: [], git: why.is_empty(), export: vault_line(p.root), generated: [], warnings: [] }
+    let out = Started { vault: p.root.clone(), rules: rules_name(p.strict), created: [], git: why.is_empty(), export: vault_line(p.root), generated: [], warnings: [] }
     for dir in ["projects", "topics", "personal", "sources", "inbox", "archive"] {
         let other = other_spelling(p.root, dir)
         if !other.is_empty() { after.warnings.push(warning(other, "path.case", "The program uses the folder \"$dir\", and this computer takes \"$other\" for the same. Rename it to \"$dir\", or to another name")) }
     }
     let rules = may_add_attributes(p.root, mut after)
     let t = store_start(p, rules, mut out, mut after)?
-    if out.git { finish(p, t, mut after) }
+    if out.git {
+        finish(p, t, mut after)
+        if !knows_name(p.root) && !after.warnings.any({ w => w.rule == "git.commit" }) {
+            after.warnings.push(warning("", "git.name", "Git does not know your name or email, so it puts the names of this account and computer into every change. Run: git config --global user.name \"Your Name\" and git config --global user.email \"you@example.com\""))
+        }
+    }
     out.generated = after.generated.clone()
     out.warnings = after.warnings.clone()
     out
 }
 
-fn store_start(p: Place, rules: bool, mut out: Started, mut after: After) -> Ticket needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError } {
-    let lock = take_lock(p.root, "write.lock", WAIT_S)?
+fn store_start(p: Place, rules: bool, mut out: Started, mut after: After) -> Ticket needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
+    let lock = hold(p.root)?
     defer std.sys.Fs.close_quiet(move lock)
     if !(inspect(p.root, SETTINGS) is .Missing) { fail refuse("exists", "There is already a wiki in ${p.root}") }
     let ignored = current(p.root, ".gitignore")? ?? ""
@@ -107,7 +155,7 @@ fn store_start(p: Place, rules: bool, mut out: Started, mut after: After) -> Tic
     let t = begin(p.root, "start the wiki", p.by, paths)
     if !more.is_empty() {
         let gap = if ignored.is_empty() || ignored.ends_with("\n") { "" } else { "\n" }
-        save(p.root, ".gitignore", "$ignored${gap}# Each copy of the wiki makes these files itself.\n${std.text.join(more, "\n")}\n")?
+        save(p.root, ".gitignore", "$ignored${gap}# Each copy of the wiki has its own files here.\n${std.text.join(more, "\n")}\n")?
         out.created.push(".gitignore")
     }
     if rules { save(p.root, ".gitattributes", ATTRIBUTES)?; out.created.push(".gitattributes") }
@@ -157,10 +205,9 @@ pub fn name_for(title: str) -> str {
     if out == "index" || out == "log" { "$out-page" } else { out }
 }
 
-/// What somebody says about a new page. `author` is `person:NAME`, or the name of an agent or a program.
-pub struct NewPage { title: str, kind: str = "", project: str = "", personal: bool = false, name: str = "", about: str = "", sources: Vec<str>, body: str = "", author: str }
-
-fn yaml_text(s: str) -> str { std.json.encode(std.text.join(s.trim().lines(), " ")) }
+/// What somebody says about a new page. `author` is `person:NAME`, or the name of an agent or a program. `more` holds the
+/// tags and the other lists, and `wait` puts the page into the inbox.
+pub struct NewPage { title: str, kind: str = "", project: str = "", personal: bool = false, name: str = "", about: str = "", sources: Vec<str>, body: str = "", author: str, more: Edits = Edits {}, wait: bool = false }
 
 /// The type as the program writes it. The simple rules take any word.
 fn kind_for(p: Place, given: str) -> str fails { Failure } {
@@ -211,8 +258,11 @@ fn draft_page(p: Place, n: NewPage, stamp: str) -> (str, str) needs { std.sys.Fs
     }
     if !sources.is_empty() { head.push("sources:\n") }
     for s in sources { head.push("  - resource: ${yaml_text(s)}\n") }
+    for l in (Edits { about: .None, status: .None, tags: n.more.tags.clone(), asked_as: n.more.asked_as.clone(), applies_to: n.more.applies_to.clone() }).lines() {
+        if !l.1.is_empty() { head.push("${l.0}: ${l.1}\n") }
+    }
     head.push("generated: { by: ${yaml_text(n.author)}, at: \"$stamp\" }\n")
-    let body = n.body.clone()
+    let body = without_mark(n.body)
     if body.trim().is_empty() && kind == "Runbook" { body = "${std.text.join(runbook_parts(), "\n\n")}\n" }
     if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
     (path, "---\n$head---\n$hub$body")
@@ -227,6 +277,13 @@ fn runbook_parts() -> Vec<str> {
 /// Makes a page from a title and stores it like every other page.
 pub fn new_page(p: Place, n: NewPage) -> Written needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
     let (path, text) = draft_page(p, n, stamp_now(std.sys.Clock.wall().ns))?
+    // The same call again, for example after a lost answer, differs only in the time.
+    if !n.wait {
+        if current(p.root, path)? is .Some(before) {
+            let at = match (try read_any(before, p.strict)) { .Ok(was) => was.generated.at.clone(), .Err(_) => "" }
+            if !at.is_empty() { let again = draft_page(p, n, at)?.1; if again == before { text = again } }
+        }
+    }
     if split_note(n.body) is .Some(_) { fail refuse("usage", "The text already has a header. Store it with: write PATH --file FILE") }
-    write_page(p, path, text, "")?
+    if n.wait { suggest(p, path, text, "")? } else { write_page(p, path, text, "")? }
 }

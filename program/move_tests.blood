@@ -1,0 +1,185 @@
+namespace wiki
+
+const HOMES: [str; 6] = ["top.md", "a/one.md", "a/two words.md", "a/b/one.md", "c/ünï (1).md", "topics/x&y#z.md"]
+const TARGETS: [str; 8] = ["new.md", "a/new.md", "a/b/c/new name.md", "c/new (2).md", "über/n%20w.md", "one.md", "c/one.md", "c/two words.md"]
+
+/// Every way to write a link from one page to another, and code that looks like one.
+fn some_link(mut t: std.Tape, at: str, to: str) -> str {
+    let url = link_to(way_to(at, to))
+    let name = to[0..to.len() - 3].clone()
+    let parts = name.split("/")
+    let leaf = if name.contains("#") { "one" } else { parts[parts.len() - 1].clone() }
+    match t.pick(22) {
+        18 => "[[$leaf#The `run` b]] and ![[$leaf|`x` y]]",
+        19 => "`[[$leaf]]` [[$leaf#`a` `b`]] [[$leaf#``c`d``|]] [[$leaf | see `it`]]",
+        20 => "[[$leaf#]] [[$leaf##H]] [[$leaf #H#]] [[$leaf#H#`I`]]",
+        21 => "| a |\n|---|\n| [[$leaf]] |\n- [[$leaf]]\n\n| a |\n|---|\n# [[$leaf#h]]",
+        10 => "[[$leaf]] ![[$leaf#h]] [[$leaf|]]",
+        11 => "[[$leaf.md#a#b]] and [[ $leaf | shown ]]",
+        12 => "| a | b |\n|---|:-:|\n| [[$leaf]] | [[$leaf\\|t]] |",
+        13 => "a | b\n--- | ---\n[[$leaf#h]] | x\n\n> | [[$leaf]] |\n> |---|",
+        14 => "[$leaf]($url) [[${std.text.lower(leaf)}]]",
+        15 => "[x](${link_to(way_to(at, TARGETS[t.pick(TARGETS.len())]))})",
+        16 => "[[${TARGETS[t.pick(TARGETS.len())].clone()}]]",
+        17 => if name.contains("#") { "x" } else { "[[$name]] - [[${std.text.lower(name)}.md#h]]" },
+        0 => "[x]($url)",
+        1 => "![x](<$url#a b> \"t\")",
+        2 => "[x](\n./$url?q=1#h)",
+        3 => "> - [x]($url) and [y]($url)",
+        4 => "[r$at]\n\n[r$at]: $url",
+        5 => if name.contains("#") { "[z](https://example.com/$url)" } else { "[[$name#h|text]]" },
+        6 => "`[x]($url)` \\[x]($url) \\[[$name]] [[$name",
+        7 => "```\n[x]($url)\n[[$name]]\n```",
+        8 => "    [x]($url)",
+        _ => "text ]( $url [ü](#h) [[#h]] ]] ]:",
+    }
+}
+
+fn some_linked_page(mut t: std.Tape, at: str) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..t.uint_span(0, 6) { parts.push(some_link(mut t, at, HOMES[t.pick(HOMES.len())])) }
+    let body = std.text.join(parts, "\n\n")
+    if t.pick(3) == 0 { return body }
+    let next = way_to(at, HOMES[t.pick(HOMES.len())])
+    "---\ntitle: a\nsources:\n  - { resource: ${std.json.encode(next)}, note: ${std.json.encode(next)} }\n  - resource: \"/${HOMES[t.pick(HOMES.len())]}\"\n  - resource: Words of a person\nsuperseded_by: '$next'\nother: [1, \"$next\"]\n---\n$body"
+}
+
+/// Where everything in a page leads, as vault paths, and all the text that is no target.
+fn leads_to(files: Files, at: str, text: str) -> Vec<str> fails { Problem } {
+    let page = read_any(text, false)?
+    let shape = outline(page.body)
+    let out: Vec<str> = []
+    for u in shape.links { out.push(match read_link(at, u) { .Local(p) => p.clone(), _ => u.clone() }) }
+    for n in all_names(shape) { let to = files.find(at, n); to.sort(); out.push(std.text.join(to, "\n")) }
+    for s in header_targets(page) { let p = header_path(at, s); out.push(if files.has(p) { p } else { s.clone() }) }
+    out
+}
+
+/// The same, as it has to be after the move.
+fn moved_leads(m: Moving, at: str, text: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    for all in leads_to(m.was, at, text)? {
+        let to: Vec<str> = []
+        for p in all.split("\n") { to.push(m.place(p)) }
+        to.sort()
+        out.push(std.text.join(to, "\n"))
+    }
+    out
+}
+
+/// The words of a reader: the headings with their links, and what each `[[link]]` shows.
+fn read_words(text: str) -> Vec<str> fails { Problem } { all_words(outline(read_any(text, false)?.body)) }
+
+/// True when a `[[link]]` of the page fits several files. Only then a move may refuse.
+fn has_doubt(m: Moving, at: str, text: str) -> bool fails { Problem } { all_names(outline(read_any(text, false)?.body)).any({ n => m.was.find(at, n).len() > 1 }) }
+
+/// Every link leads where it led. Only one that led to no file may lead to the moved page, and then the move names it.
+fn leads_on(m: Moving, at: str, text: str, next: str) -> bool fails { Problem } {
+    let want = moved_leads(m, at, text)?
+    let have = leads_to(m.now, m.place(at), next)?
+    if want.len() != have.len() { return false }
+    for i in 0..want.len() {
+        if want[i] == have[i] { continue }
+        if want[i].contains("\n") || m.now.has(want[i]) || have[i] != m.new || m.woken(at, text).is_empty() { return false }
+    }
+    true
+}
+
+fn move_agrees(mut t: std.Tape) -> bool fails { Problem } {
+    let files: Vec<str> = []
+    for h in HOMES { files.push(h.clone()) }
+    let old = HOMES[t.pick(HOMES.len())].clone()
+    let new = TARGETS[t.pick(TARGETS.len())].clone()
+    let m = Moving.of(old, new, files)
+    for at in files {
+        let text = some_linked_page(mut t, at)
+        let .Ok(next) = try relink(m, at, text) else { if has_doubt(m, at, text)? { continue }; return false }
+        if !leads_on(m, at, text, next)? { return false }
+        if read_words(next)? != read_words(text)? { return false }
+        if !m.woken(at, text).is_empty() { continue }
+        // Going back gives the same places, and a second repair finds nothing to do.
+        let back = Moving.of(new, old, m.now.paths)
+        if (try relink(back, m.place(at), next)) is .Ok(home) { if leads_to(m.was, at, home)? != leads_to(m.was, at, text)? || read_words(home)? != read_words(text)? { return false } }
+        else if !has_doubt(back, m.place(at), next)? { return false }
+        // Code and every other line stay byte for byte.
+        let kept = text.split("```")
+        let now = next.split("```")
+        if kept.len() != now.len() { return false }
+        for i in 0..kept.len() { if i % 2 == 1 && kept[i] != now[i] { return false } }
+    }
+    true
+}
+
+test "after a move every link leads where it led before, a reader sees the same words, and code stays" {
+    verify.property(name: "move_links", seed: 51, trials: 1500) { mut t => move_agrees(mut t) ?? false }
+}
+
+/// A `[[link]]` with code in its heading or its text is a link, and one inside code is none.
+fn code_in_link(mut t: std.Tape) -> bool {
+    let parts: Vec<str> = []
+    for _ in 0..t.uint_span(1, 4) { parts.push(match t.pick(5) { 0 => "`run`", 1 => "``a ` b``", 2 => "word", 3 => "`x|y`", _ => "`[z]`" }) }
+    let more = std.text.join(parts, " ")
+    let link = "[[a/one${if t.pick(2) == 0 { "#" } else { "|" }}$more]]"
+    let plain = !more.contains("[z]")
+    let seen = names_in(outline("see $link and `x` [[two]] `y`"))
+    if plain && seen != ["a/one", "two"] { return false }
+    let whole = "```` $link ````"
+    names_in(outline("`x` $whole [[two]]")) == ["two"] && names_in(outline("[[one#h `[[b]]`")).is_empty()
+}
+
+test "code in a [[link]] is part of it, and a [[link]] in code is none" {
+    verify.property(name: "code_in_link", seed: 54, trials: 500) { mut t => code_in_link(mut t) }
+}
+
+/// An approved page keeps its approval through a move, and a page that changed since does not get it back.
+fn approval_moves(mut t: std.Tape) -> bool fails { Problem } {
+    let files: Vec<str> = []
+    for h in HOMES { files.push(h.clone()) }
+    let at = HOMES[t.pick(HOMES.len())].clone()
+    let m = Moving.of(HOMES[t.pick(HOMES.len())], TARGETS[t.pick(TARGETS.len())], files)
+    let waits = put_header(some_linked_page(mut t, at), "suggested", "{ to: \"x.md\", base: \"none\", at: \"2026-12-25T00:00:00Z\" }")?
+    let live = accepted_text(waits, read_page(waits)?, Approval { by: "agent/x", said: "yes, text: \"sha256:0\", was: \"x\"" }, "2026-12-25T00:00:00Z")?
+    let .Ok(next) = try relink(m, at, live) else { return has_doubt(m, at, live)? }
+    let page = read_page(next)?
+    let was = if next == live { "" } else { seal_of(live) }
+    if page.trust != SAID || !page.owned || page.verified.was != was || page.verified.said != "yes, text: \"sha256:0\", was: \"x\"" { return false }
+    let edited = "$live."
+    let still = read_page(relink(m, at, edited)?)?
+    still.trust == CHANGED && still.owned && still.verified.text == seal_of(live) && still.verified.was.is_empty()
+}
+
+test "a move keeps an approval for the approved text only" {
+    verify.property(name: "move_approval", seed: 52, trials: 800) { mut t => approval_moves(mut t) ?? false }
+}
+
+/// Cuts the power at a random step of a move. The next command finds all of it done, or nothing.
+fn move_survives_a_cut(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sim.Disk } fails { Failure, std.sys.IoError, BadIndex } {
+    let p = Place { root: "/vault", index: "/idx/x.idx" }
+    if t.pick(2) == 0 { std.sys.Fs.make_dir_all("/vault/.git")? }
+    std.sys.Fs.make_dir_all("/vault/projects")?
+    std.sys.Fs.make_dir_all("/idx")?
+    let one = write_page(p, "topics/one.md", small("Topic", "One", "[two](two.md)"), "")?
+    let two = write_page(p, "topics/two.md", small("Topic", "Two", "[one](one.md)"), "")?
+    let waits = suggest(p, "topics/two.md", small("Topic", "Two", "better [one](one.md)"), two.digest)?.path
+    let _ = std.sim.Disk.run(.Cut { at: t.uint_span(1, 200), before: t.pick(2) == 0 })?
+    let _: Option<Written> = try relocate(p, "topics/one.md", "sources/new.md", one.digest)
+    let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1000) })?
+    if is_cut_off(p.root) { recover(p)? }
+    if is_cut_off(p.root) { return false }
+    let new = body_at("/vault/sources/new.md")
+    let old = body_at("/vault/topics/one.md")
+    let link = if new.is_empty() { "[one](one.md)" } else { "[one](../sources/new.md)" }
+    if (if new.is_empty() { old != "[two](two.md)" } else { !old.is_empty() || new != "[two](../topics/two.md)" }) { return false }
+    if body_at("/vault/topics/two.md") != link || body_at("/vault/$waits") != "better $link" { return false }
+    let _ = accept(p, waits, waits_as(p, waits), Approval { by: "agent/y" })?
+    body_at("/vault/topics/two.md") == "better $link"
+}
+
+test "a cut in any step of a move leaves all of it or nothing" {
+    verify.property(name: "move_survives_a_cut", seed: 53, trials: 600) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty } {
+            let done: Option<bool> = try move_survives_a_cut(mut t)
+            done ?? false
+        }
+    }
+}

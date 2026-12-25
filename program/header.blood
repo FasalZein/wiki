@@ -1,0 +1,98 @@
+namespace wiki
+
+// The header of a page as the program writes it. Changes work on the text, so every other byte stays.
+
+/// What a caller says about the header. `.None` leaves a key as it is, and an empty value removes it.
+pub struct Edits { title: Option<str> = .None, about: Option<str> = .None, status: Option<str> = .None, tags: Option<Vec<str>> = .None, asked_as: Option<Vec<str>> = .None, applies_to: Option<Vec<str>> = .None,
+    /// The page that replaces this one, as the header names it.
+    superseded_by: Option<str> = .None }
+
+/// A text on one line, in quotes. YAML reads the quotes of JSON.
+fn yaml_text(s: str) -> str { std.json.encode(std.text.join(s.trim().lines(), " ")) }
+
+fn yaml_list(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in all { out.push(yaml_text(s)) }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// Each key that the caller names, with its value in YAML; the value is empty when the key goes.
+fn Edits.lines(e: Edits) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in [("title", e.title.clone()), ("description", e.about.clone()), ("status", e.status.clone()), ("superseded_by", e.superseded_by.clone())] {
+        if x.1 is .Some(s) { out.push((x.0.clone(), if s.trim().is_empty() { "" } else if s == "draft" || s == "stable" || s == "deprecated" { s.clone() } else { yaml_text(s) })) }
+    }
+    for x in [("tags", e.tags.clone()), ("asked_as", e.asked_as.clone()), ("applies_to", e.applies_to.clone())] {
+        if x.1 is .Some(all) { out.push((x.0.clone(), if all.is_empty() { "" } else { yaml_list(all) })) }
+    }
+    out
+}
+
+pub fn Edits.is_none(e: Edits) -> bool { e.lines().is_empty() }
+
+/// The value of a header key as data, to compare two of them; empty when the key is not there.
+fn value_at(text: str, key: str) -> str {
+    if split_note(text) is .None { return "" }
+    let .Ok(note) = try parse_note(text) else { return "" }
+    match note.data.get_view(key) { .Some(v) => v.to_owned().encode(), .None => "" }
+}
+
+/// The page with the keys changed that the caller names. A key that has its value already stays where it is, so
+/// the same call again changes nothing.
+pub fn with_edits(text: str, e: Edits) -> str fails { Problem } {
+    let out = text.clone()
+    for l in e.lines() {
+        let have = value_at(out, l.0)
+        if l.1.is_empty() { if !have.is_empty() { out = drop_header(out, l.0)? }; continue }
+        if have != value_at("---\n${l.0}: ${l.1}\n---\n", l.0) { out = put_header(out, l.0, l.1)? }
+    }
+    out
+}
+
+/// The text without the mark that some editors of Windows put before it.
+pub fn without_mark(text: str) -> str { if text.starts_with("\u{FEFF}") { text[3..].clone() } else { text.clone() } }
+
+/// The header of `page` with another body. A page without a header gives the body alone.
+pub fn with_body(page: str, body: str) -> str {
+    let .Some(s) = split_note(page) else { return without_mark(body) }
+    let head = page[0..s.body].clone()
+    "$head${if head.ends_with("\n") { "" } else { "\n" }}${without_mark(body)}"
+}
+
+/// The page as `by` wrote it at `stamp`.
+pub fn written_by(text: str, by: str, stamp: str) -> str fails { Problem } { put_header(text, "generated", "{ by: ${std.json.encode(by)}, at: \"$stamp\" }")? }
+
+/// The page without its check. Nobody has run the steps of a runbook that lost its check, so it is a draft again.
+pub fn unchecked(text: str) -> str fails { Problem } {
+    if value_at(text, "verified").is_empty() { return text.clone() }
+    let out = drop_header(text, "verified")?
+    let page = read_any(out, false)?
+    if page.kind == "Runbook" && page.status != "draft" && page.status != "deprecated" { out = set_header(out, "status", "draft")? }
+    out
+}
+
+/// True when two pages have the same text below the header. It then has the same writer, whatever the headers say.
+fn same_body(a: str, b: str) -> bool {
+    let .Ok(x) = try read_any(a, false) else { return false }
+    let .Ok(y) = try read_any(b, false) else { return false }
+    x.body == y.body
+}
+
+/// The page with the writer that `page` names, or with none when that names none.
+fn written_as(text: str, page: str) -> str fails { Problem } {
+    let who = value_at(page, "generated")
+    if value_at(text, "generated") == who { return text.clone() }
+    if who.is_empty() { drop_header(text, "generated")? } else { put_header(text, "generated", who)? }
+}
+
+/// True when two pages are the same, byte for byte, but for who wrote and who checked them.
+pub fn same_text(a: str, b: str) -> bool {
+    bare_text(a) == bare_text(b)
+}
+
+fn bare_text(text: str) -> str {
+    let one = edit_header(text, "generated", "") ?? text
+    let out = edit_header(one, "verified", "") ?? one
+    // A header that held nothing else counts as none.
+    if out.starts_with("---\n---\n") { out[8..].clone() } else { out }
+}

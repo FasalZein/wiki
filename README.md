@@ -1,8 +1,8 @@
 # wiki
 
-`wiki` is a command-line program for a knowledge base of plain Markdown files. People and their AI agents share it: they search and read it, suggest changes, approve them and check the pages. It is for one person or a team who want every change in Git.
+`wiki` keeps what you know in plain Markdown pages, and your AI agent does the work. You say what to remember or ask a question. The agent writes, finds, checks and repairs the pages through this command-line program. You read them in Obsidian or any editor, and nothing counts as your decision without your yes.
 
-It runs on Macs with an Apple chip, on Linux and on Windows. It is young: version 0.1.0, so keep a pushed copy of your notes.
+It is for one person or a team. Every change goes into Git on your computer. It runs on Macs with an Apple chip, on Linux and on Windows. It is young: version 0.1.0, so keep a pushed copy of your notes.
 
 It is written in Blood, and a search in about 2,900 notes takes 0.04 seconds and 25 MB of memory (measured on an M4 Pro).
 
@@ -75,64 +75,50 @@ git config --global user.email "you@example.com"
 
 To build it yourself, see [program/README.md](program/README.md).
 
-## The first five minutes
+## Give it to your agent
 
-Make a wiki in a new folder:
-
-```console
-$ wiki init notes
-/path/to/notes is a wiki now, with the strict rules.
-
-Tell your shell where it is. Put this line into ~/.zshrc or ~/.bashrc, and open a new terminal:
-
-    export WIKI_VAULT=/path/to/notes
-
-Then make a page:
-
-    wiki new "My first page" --about "What it tells" --text "The text"
+```sh
+wiki skill --install
 ```
 
-`/path/to/notes` stands for the full path of your folder. On Windows the line is `setx WIKI_VAULT C:\path\to\notes`, for PowerShell, and it counts for every new window. Run the line, then make a page, find it and read it:
+This writes a skill, which tells an agent how to use the wiki, for Claude Code, Codex, Pi, Cursor, Gemini CLI and OpenCode. For another agent see the [guide](docs/guide.md#an-ai-agent). Start a new session, and say what you want:
 
-```console
-$ wiki new "Sourdough bread" --about "How we bake the weekly bread" --text "Feed the starter the evening before. Bake at 230 degrees for 35 minutes."
-Stored topics/sourdough-bread.md
+- "Make me a wiki in ~/notes."
+- "Turn my Obsidian folder into a wiki."
+- "Remember that the oven needs 20 minutes to heat up."
+- "What do we know about the oven?"
+- "Go through what waits."
+- "Is the wiki healthy?"
 
-$ wiki find "bread starter"
-Sourdough bread  (topics/sourdough-bread.md)
-    Topic, stable, unverified
-    Feed the starter the evening before. Bake at 230 degrees for 35 minutes.
+What you tell the agent to remember is there at once, marked as `unverified`. What it wants to add on its own waits in an inbox.
 
+## Read it in Obsidian
 
-$ wiki show topics/sourdough-bread.md
-topics/sourdough-bread.md
-Topic, stable, unverified
-Checked or written today
-Digest sha256:2a11435f3b0bba8fe92bb90d618b1e64d83a4a5b9b1f1fb0fa0f0959e7cc7c8b
+Open the folder of the wiki as a vault. `index.md` lists the pages, unless you have an `index.md` of your own. You can change a page there, or in any editor.
 
----
-type: "Topic"
-title: "Sourdough bread"
-description: "How we bake the weekly bread"
-status: stable
-sources:
-  - resource: "person:anna"
-generated: { by: "person:anna", at: "2026-12-25T07:56:24Z" }
----
-Feed the starter the evening before. Bake at 230 degrees for 35 minutes.
+## What your yes means
 
-$ wiki check
-Warning: topics/sourdough-bread.md: No page links here
-1 page, 0 errors, 1 warning
+For a decision, a page about you, or a page that you approved before, the agent shows you the text and asks. When you say yes, the page goes live. It keeps your words, the name of the agent and a digest of the text, so a later change shows.
+
+This stops mistakes. It does not prove that you said it: a program that can run `wiki` can also make up your yes.
+
+## By hand
+
+Everything works without an agent too:
+
+```sh
+wiki init notes
+wiki new "Sourdough bread" --about "How we bake the weekly bread" --text "Bake at 230 degrees for 35 minutes."
+wiki find "bread"
+wiki show topics/sourdough-bread.md
+wiki check
 ```
 
-The warning is only a hint: no other page links to this one yet. `unverified` means that nobody has checked the page. The digest names this exact text; you need it to change the page.
+`init` makes the wiki and names it as the default, so every command finds it. `check` warns that no other page links to this one yet, which is only a hint.
 
 ## Where to go next
 
-- [One person](docs/guide.md#a-person-alone): use it for your own notes, also notes that you have already.
-- [A team](docs/guide.md#a-team): share it through Git, suggest and accept changes.
-- [An AI agent](docs/guide.md#an-ai-agent): let your agent read it and suggest pages.
+- The guide for [one person](docs/guide.md#a-person-alone), for [a team](docs/guide.md#a-team) and for [an AI agent](docs/guide.md#an-ai-agent).
 - [The format of a page](docs/format.md) and [all commands](docs/commands.md).
 
 ## What it does not do
@@ -140,7 +126,7 @@ The warning is only a hint: no other page links to this one yet. `unverified` me
 - It does not search by meaning. It finds words.
 - It has no web page.
 - It does not sync. You run `git pull` and `git push`.
-- It does not prove who somebody is. `--owner` stops mistakes, not a determined person or program.
+- It does not prove who somebody is. A yes stops mistakes, not a determined person or program.
 - It does not split Chinese or Japanese text into words.
 - It has no version for Macs with an Intel chip or for Windows on ARM.
 - The Windows version was tested on Windows Server 2025 and 2022, which share their base with Windows 11 and 10. Nobody has tested it on a Windows 10 or 11 computer yet.

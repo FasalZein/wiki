@@ -187,6 +187,91 @@ pub fn own_folder(root: str, dir: str) -> str needs { std.sys.Fs } fails { std.s
     "$root/$dir"
 }
 
+/// Refuses when a folder of the program's own files leads elsewhere, or when Git brought something into it that the
+/// program would act on. Git can carry both into a copy of the wiki, and the program would then write outside of it, or
+/// do what somebody else wrote down.
+pub fn check_own(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Failure } {
+    for dir in [".wiki", ".wiki/locks", QUEUE, ".wiki/kept"] {
+        if inspect(root, dir) is .Link { fail refuse("path", "$dir is a link, and the program keeps its own files only in a real folder there. Nothing was changed. Remove $dir, and repeat your call") }
+    }
+    if is_cut_off(root) { check_carried(root)? }
+    for e in (try std.sys.Fs.list("$root/$QUEUE")).ok() ?? [] {
+        if !e.name.ends_with(".ready") && !e.name.ends_with(".open") { continue }
+        // Without an answer from Git no commit works either, so nothing in the queue is used.
+        check_carried(root) catch { x => if x.code != "git" { fail x } }
+        break
+    }
+}
+
+/// Whether Git can keep files of this folder. A repository without an index keeps none, so nobody has to ask it.
+fn may_be_in_git(root: str) -> bool needs { std.sys.Fs } {
+    if inspect(root, ".git") is .Dir { return !(inspect(root, ".git/index") is .Missing) }
+    let dir = root.clone()
+    while true {
+        if (try std.sys.Fs.lstat("$dir/.git")) is .Ok(_) { return true }
+        let up = (try folder_above(dir)).ok() ?? ""
+        if up.is_empty() || up == dir { return false }
+        dir = up
+    }
+    false
+}
+
+/// Whether two paths open the same file or folder. A system that has no numbers for them goes by the letters.
+fn same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Ok(x) = try std.sys.Fs.lstat(a) else { return false }
+    let .Ok(y) = try std.sys.Fs.lstat(b) else { return false }
+    if x.file_id() is .Some(id) { return y.file_id() == .Some(id) }
+    std.text.lower(a) == std.text.lower(b)
+}
+
+/// The files that Git keeps in `.wiki`. Some disks take other letters for the same name, such as `.WIKI`, so the names in
+/// Git are held against the folder itself. Fails with the code `git` when Git gives no answer.
+fn carried(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Failure } {
+    let out: Vec<str> = []
+    if !may_be_in_git(root) { return out }
+    let said = ""
+    match (try run_git(root, local_vars(), ["ls-files", "-z"])) {
+        .Ok(done) => {
+            if !succeeded(done) { fail refuse("git", "Git does not say which files it keeps: ${short_error(done.stderr)}") }
+            said = done.stdout.clone()
+        }
+        .Err(_) => fail refuse("git", "Git does not say which files it keeps, because it did not run"),
+    }
+    let tops: Map<str, bool> = Map.new()
+    for path in said.split("\0") {
+        if path.is_empty() { continue }
+        let top = path.split("/")[0].clone()
+        if !tops.contains(top) {
+            tops.insert(top.clone(), top == ".wiki" || same_entry("$root/$top", "$root/.wiki"))
+        }
+        if tops.get_cloned(top) == .Some(true) && !out.contains(path) { out.push(path.clone()) }
+    }
+    out
+}
+
+/// Refuses to act on a note in `.wiki` while Git keeps anything there: then somebody else can have written the note.
+fn check_carried(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Failure } {
+    let files = carried(root)?
+    if files.is_empty() { return }
+    fail refuse("damaged", "Git keeps files in .wiki, the folder of the program's own files: ${some_of(files)}. They can come from somebody else, so the notes there are not used, and nothing was changed. Take them out of Git with \"git rm -r --cached -- ${files[0]}\", for each of them. Then delete these files, unless you know that this program wrote them here, and repeat your call")
+}
+
+/// True when the program can have written this note: it names only pages, lists and the files of `init`.
+fn is_own_note(c: Change) -> bool { !c.paths.any({ p => !page_place(p) && p != SETTINGS && p != ".gitignore" && p != ".gitattributes" }) }
+
+/// The notes in the queue that the program did not write. No commit takes them.
+pub fn strange_notes(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list("$root/$QUEUE")).ok() ?? [] {
+        if !e.name.ends_with(".ready") { continue }
+        if !(e.kind is .File) { out.push("$QUEUE/${e.name}"); continue }
+        let .Ok(bytes) = try std.sys.Fs.read("$root/$QUEUE/${e.name}") else { continue }
+        if (try std.json.decode<Change>(std.text.from_utf8_lossy(bytes))) is .Ok(c) { if !is_own_note(c) { out.push("$QUEUE/${e.name}") } }
+    }
+    out.sort()
+    out
+}
+
 /// Notes a change before it happens. The caller holds the vault lock, so an unfinished note of another
 /// writer belongs to one that was killed, and its files are committed with the next change.
 /// Losing a note is safe: `keep` commits the text of a page before the next change replaces it.
@@ -220,13 +305,13 @@ fn ready(root: str, t: Ticket) needs { std.sys.Fs } {
 fn waiting_changes(root: str, own: str) -> Vec<Ticket> needs { std.sys.Fs } {
     let out: Vec<Ticket> = []
     for e in (try std.sys.Fs.list("$root/$QUEUE")).ok() ?? [] {
-        if !e.name.ends_with(".ready") { continue }
+        if !e.name.ends_with(".ready") || !(e.kind is .File) { continue }
         let name = e.name[0..e.name.len() - 6].clone()
         if out.len() >= BATCH && name != own { continue }
         // A note that cannot be read now waits for the next commit.
         let .Ok(bytes) = try std.sys.Fs.read("$root/$QUEUE/${e.name}") else { continue }
         match (try std.json.decode<Change>(std.text.from_utf8_lossy(bytes))) {
-            .Ok(c) => out.push(Ticket.new(name, c.what, c.by, c.paths)),
+            .Ok(c) => if is_own_note(c) { out.push(Ticket.new(name, c.what, c.by, c.paths)) },
             .Err(_) => drop_note(root, name),
         }
     }
@@ -354,12 +439,19 @@ fn commit_by_files(r: Repo, commit: Vec<str>, own: Vec<str>) -> Vec<str> needs {
 
 fn one_line(s: str) -> str { std.text.join(s.trim().lines(), " ") }
 
+/// Whether Git knows who makes a commit. Otherwise it takes the names of the account and of the computer, or refuses.
+fn knows_name(root: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    match (try run_git(root, local_vars(), ASK_NAME.split(" "))) { .Ok(done) => succeeded(done), .Err(_) => true }
+}
+
 const NO_NAME: str = "Git does not know your name yet. Run: git config --global user.name \"Your Name\" and git config --global user.email \"you@example.com\". The next change commits this one too"
 
 /// Commits everything that waits, with `own` among it, and returns the paths that stay out of Git, each
 /// with the reason. The caller holds the Git lock.
 fn commit_waiting(r: Repo, own: Ticket) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
     let all = waiting_changes(r.root, own.name)
+    // A `git pull` can have brought a note since this command began.
+    if all.any({ t => t.name != own.name }) { check_carried(r.root)? }
     if !all.any({ t => t.name == own.name }) { all.push(own.twin()) }
     let refused: Vec<(str, str)> = []
     let first = try { refused = commit_changes(r, all)?; refuse("", "") } catch { e => refuse(e.code, e.message) }

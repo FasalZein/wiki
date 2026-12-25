@@ -52,7 +52,8 @@ fn check_merge(path: str, text: str) -> Vec<Problem> {
 pub fn check_page(path: str, at: str, page: Page, shape: Outline, strict: bool) -> Vec<Problem> {
     let out: Vec<Problem> = []
     let area = area_of(at)
-    let fault = path_fault(at)
+    // With the simple rules a note of the user can have the name of a list. `place_fault` keeps a new one from it.
+    let fault = if !strict && is_generated(std.text.ascii_lower_str(at)) { "" } else { path_fault(at) }
     if !fault.is_empty() { out.push(broken(path, "page.path", "$fault: $at")) }
     if area is .Inbox || area is .Archive { out.push(broken(path, "page.place", "Pages do not go into inbox/ or archive/ directly")) }
     for t in [("verified.at", page.verified.at.clone()), ("stale_after", page.stale_after.clone())] {
@@ -119,11 +120,13 @@ fn check_strict(path: str, at: str, page: Page, shape: Outline, mut out: Vec<Pro
 }
 
 const MOST_ASKED: u64 = 8
+const FALSE_YES: str = "\"via\" and \"said\" in \"verified\" are for a yes of the owner, and this entry names no person. Only \"accept\" writes them. Remove them"
 
 /// What makes a page worse but is no reason to refuse it.
 pub fn advise(path: str, page: Page) -> Vec<Problem> {
     let out: Vec<Problem> = []
     if page.asked_as.len() > MOST_ASKED { out.push(warning(path, "header.asked_as", "asked_as has ${page.asked_as.len()} lines; more than $MOST_ASKED make the page a hit for too much. Keep the most likely ones")) }
+    if has_false_yes(page) { out.push(warning(path, "header.verified", FALSE_YES)) }
     if !page.outdated.is_empty() { out.push(warning(path, "header.outdated", "The text changed after ${page.outdated} checked it, so that check no longer counts")) }
     out
 }
@@ -134,8 +137,39 @@ fn makes_list(root: str, path: str) -> bool needs { std.sys.Fs } {
     path.ends_with("/index.md") && area_of(path) is .Project && inspect(root, "projects/${project_of(path)}") is .Dir
 }
 
+/// The pages that wait in the inbox: where each wants to go, and the file that it is in now.
+fn waiting_pages(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for e in (try std.sys.Fs.list("$root/inbox")).ok() ?? [] {
+        if !(e.kind is .File) || !e.name.ends_with(".md") || e.name.starts_with(".") { continue }
+        let read: Option<str> = try std.sys.Fs.read_text("$root/inbox/${e.name}")
+        let .Some(text) = read else { continue }
+        if (try read_page(text)) is .Ok(page) { if !page.suggested_to.is_empty() { out.insert(page.suggested_to.clone(), "inbox/${e.name}") } }
+    }
+    out
+}
+
+/// What to say about a path that has no file: it can still wait in the inbox.
+fn absent(path: str, rule: str, target: str, message: str, waits: Map<str, str>) -> Problem {
+    match waits.get_view(target) {
+        .Some(at) => warning(path, "link.waiting", "$target still waits in the inbox, as $at. The link works once somebody accepts it"),
+        .None => broken(path, rule, message),
+    }
+}
+
+/// What is wrong with the name in a `[[link]]`. The files are listed only when a page has such a link.
+fn name_fault(root: str, path: str, at: str, name: str, waits: Map<str, str>, mut files: Names) -> Option<Problem> needs { std.sys.Fs } {
+    let fits = files.known(root, at, name)
+    if fits.count == 1 || (fits.count == 0 && !Files.of([at.clone()]).find(at, name).is_empty()) { return .None }
+    if fits.count > 1 { return .Some(warning(path, "link.unclear", "[[$name]] fits ${fits.names}. Write the path of the one you mean")) }
+    let coming: Vec<str> = []
+    for to in waits.keys_view() { coming.push(to.clone()) }
+    let later = Files.of(coming).find(at, name)
+    .Some(absent(path, "link.missing", if later.is_empty() { "" } else { later[0] }, "No file fits [[$name]]", waits))
+}
+
 /// The rules that need the vault: links and sources that lead nowhere, and the link to the hub.
-pub fn check_targets(root: str, path: str, at: str, page: Page, shape: Outline, strict: bool, mut history: History) -> Vec<Problem> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub fn check_targets(root: str, path: str, at: str, page: Page, shape: Outline, strict: bool, waits: Map<str, str>, mut history: History, mut files: Names) -> Vec<Problem> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let out: Vec<Problem> = []
     let hub = "projects/${project_of(at)}/${project_of(at)}.md"
     let to_hub = at == hub || !(area_of(at) is .Project)
@@ -144,13 +178,23 @@ pub fn check_targets(root: str, path: str, at: str, page: Page, shape: Outline, 
             if target == hub { to_hub = true }
             if target == at || target.is_empty() { continue }
             let there = inspect(root, target)
-            if there is .Missing { if !makes_list(root, target) { out.push(broken(path, "link.missing", "No file at $target")) } }
+            if there is .Missing { if !makes_list(root, target) { out.push(absent(path, "link.missing", target, "No file at $target", waits)) } }
             else if !(there is .File || there is .Dir) { out.push(broken(path, "link.bad", "Target is not a regular file: $target")) }
         }
     }
+    if !strict {
+        // A page can name many that nobody wrote yet, so they share one warning.
+        let missing: Vec<str> = []
+        for name in names_in(shape) {
+            let .Some(p) = name_fault(root, path, at, name, waits, mut files) else { continue }
+            if p.rule == "link.missing" { missing.push("[[$name]]") } else { out.push(p) }
+        }
+        if missing.len() == 1 { out.push(broken(path, "link.missing", "No file fits ${missing[0]}")) }
+        else if missing.len() > 1 { out.push(broken(path, "link.missing", "No file fits ${missing.len()} of the [[links]]: ${some_of(missing)}")) }
+    }
     for s in page.sources {
         match read_header_link(at, s) {
-            .Local(target) => { if !(inspect(root, target) is .File) { out.push(broken(path, "source.missing", "No file at $target")) } }
+            .Local(target) => { if !(inspect(root, target) is .File) { out.push(absent(path, "source.missing", target, "No file at $target", waits)) } }
             .Old(old) => match history.holds(root, old) {
                 .Some(true) => {}
                 .Some(false) => out.push(broken(path, "source.missing", "Commit ${old.commit} has no ${old.path}")),
@@ -160,7 +204,7 @@ pub fn check_targets(root: str, path: str, at: str, page: Page, shape: Outline, 
         }
     }
     let next = header_path(at, page.superseded_by)
-    if !next.is_empty() && !(inspect(root, next) is .File) { out.push(broken(path, "header.superseded", "No page at $next")) }
+    if !next.is_empty() && !(inspect(root, next) is .File) { out.push(absent(path, "header.superseded", next, "No page at $next", waits)) }
     if !strict { for p in mut out { p.level = "warning" } }
     else if !to_hub { out.push(broken(path, "link.hub", "The text needs a link to the project page $hub")) }
     out
@@ -214,6 +258,8 @@ pub fn check(root: str, x: Index, strict: bool, repos: Map<str, str>, now: i64) 
     let archived: u64 = 0
     let crlf = false
     let history = History.new()
+    let waits = waiting_pages(root)
+    let files = Names.new()
     for f in found.pages {
         let bytes: Vec<u8> = []
         match (try std.sys.Fs.read("$root/${f.path}")) {
@@ -246,7 +292,7 @@ pub fn check(root: str, x: Index, strict: bool, repos: Map<str, str>, now: i64) 
                 let shape = outline(page.body)
                 for p in check_page(f.path, at, page, shape, strict) { out.push(p.clone()) }
                 for p in advise(f.path, page) { out.push(p.clone()) }
-                for p in check_targets(root, f.path, at, page, shape, strict, mut history) { out.push(p.clone()) }
+                for p in check_targets(root, f.path, at, page, shape, strict, waits, mut history, mut files) { out.push(p.clone()) }
                 if area is .Inbox { continue }
                 if is_stale(page.stale_after, now) { out.push(warning(f.path, "page.stale", "Needs a new check since ${page.stale_after}")) }
                 for l in local_links(f.path, page, shape) { if l != f.path { linked.insert(l.clone()) } }
@@ -288,10 +334,12 @@ pub fn check(root: str, x: Index, strict: bool, repos: Map<str, str>, now: i64) 
             }
         }
     }
+    for f in strange_notes(root) { out.push(warning(f, "git.note", "This program did not write this note for Git, so no commit takes the files that it names. Remove it")) }
     if crlf && has_git(root) { for w in line_end_warning(root) { out.push(w.clone()) } }
     for f in stale_files(root, found.dirs, x.docs) { out.push(warning(f, "index.stale", "This list is missing or old. \"index\" writes it again, and so does every change")) }
     for f in listed_in_git(root, found.dirs, x.docs) { out.push(warning(f, "index.tracked", "Git keeps this list, so two people who add pages get a merge conflict. Run: git rm --cached $f, and add it to .gitignore")) }
     for f in handmade_files(root, found.dirs, x.docs) { out.push(warning(f, "index.handmade", HANDMADE)) }
+    if !strict { for f in found.pages { if is_generated(std.text.ascii_lower_str(f.path)) { out.push(warning(f.path, "index.handmade", NOTE_THERE)) } } }
     let ours: Set<str> = Set.new()
     for f in generated_files(found.dirs, x.docs) { ours.insert(f.0.clone()) }
     for f in found.lists {

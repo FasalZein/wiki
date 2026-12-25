@@ -14,7 +14,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { pathFits, repoFinder } from "./match.ts";
-import { type Page, pageReader } from "./pages.ts";
+import { type Page, pageReader, vaultFolder } from "./pages.ts";
 
 const OPENS = new Set(["read", "edit", "write"]);
 const REFRESH_MS = 10 * 60_000;
@@ -26,9 +26,9 @@ function absolute(path: string, cwd: string): string {
 }
 
 export default function wikiPointer(pi: ExtensionAPI) {
-	const vault = process.env.WIKI_VAULT;
+	const vault = vaultFolder();
 	if (!vault) return;
-	const readPages = pageReader(resolve(vault));
+	const readPages = pageReader(vault);
 	let repoOf = repoFinder();
 	const shown = new Set<string>();
 	const opened = new Set<string>();

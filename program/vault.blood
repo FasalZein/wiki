@@ -9,7 +9,7 @@ pub struct Problem { path: str, rule: str, message: str, level: str = "error" }
 
 /// Everything one walk of the vault found, each list sorted by path bytes.
 /// `temporary` are the unfinished files that a killed writer left. `lists` are the files with a name that
-/// only lists have, whoever wrote them.
+/// only lists have, whoever wrote them; with the simple rules a note of the user there is among the pages.
 pub struct Scan { pages: Vec<FileStat>, lists: Vec<str>, dirs: Vec<str>, temporary: Vec<str>, problems: Vec<Problem> }
 
 /// Lowercase letters and digits in groups joined by single hyphens; `index` and `log` are taken.
@@ -75,10 +75,35 @@ pub fn path_fault(path: str) -> str {
     ""
 }
 
+/// True for a path where a walk of the vault can find a page or a list. A note that Git carried here can name any path,
+/// so everything that acts on one asks this first.
+pub fn page_place(path: str) -> bool {
+    if !path.ends_with(".md") || path.contains("\0") || (on_windows() && path.contains("\\")) || !system_fault(path).is_empty() { return false }
+    for part in path.split("/") { if part.is_empty() || skipped(part) { return false } }
+    true
+}
+
 /// True for the places of the files that the program writes itself. They are never searched. An `index.md` elsewhere is a page like any other.
 pub fn is_generated(path: str) -> bool {
     if path == "index.md" || path == "runbooks.md" { return true }
     path.ends_with("/index.md") && area_of(path) is .Project
+}
+
+/// The last line of a list that the program made starts with this. `with_seal` writes it.
+const SEAL: str = "<!-- wiki list "
+
+/// True when a file in the place of a list never was one: with the simple rules it is a note of the user, and a page like any other.
+fn is_note(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !(inspect(root, path) is .File) { return false }
+    let .Ok(bytes) = try std.sys.Fs.read("$root/$path") else { return false }
+    let text = std.text.from_utf8_lossy(bytes).trim_end()
+    let last = match (try text.rfind("\n")).ok() { .Some(at) => at + 1, .None => 0 }
+    !text[last..].starts_with(SEAL)
+}
+
+/// Why nobody can write to a path here, like `path_fault`; a note of the user in the place of a list can change.
+pub fn place_fault(root: str, strict: bool, path: str) -> str needs { std.sys.Fs } {
+    if !strict && is_generated(std.text.ascii_lower_str(path)) && is_note(root, path) { "" } else { path_fault(path) }
 }
 
 /// Folders that hold no pages: hidden ones, such as the trash and the settings of an editor, and attachments.
@@ -118,6 +143,19 @@ fn visit(root: str, dir: str, mut out: Scan) needs { std.sys.Fs } fails { std.sy
 pub fn scan(root: str) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = Scan { pages: [], lists: [], dirs: [], temporary: [], problems: [] }
     visit(root, "", mut out)?
+    // Settings that cannot be read count as strict, as without any. The commands refuse them before.
+    let rules: Option<Settings> = if out.lists.is_empty() { .None } else { try read_settings(root) }
+    if rules is .Some(s) {
+        if !s.strict {
+            let lists: Vec<str> = []
+            for f in out.lists {
+                let state = (try std.sys.Fs.lstat("$root/$f")).ok()
+                if state is .Some(st) { if is_note(root, f) { out.pages.push(FileStat { path: f.clone(), size: st.len, mtime: st.modified.ns }); continue } }
+                lists.push(f.clone())
+            }
+            out.lists = lists
+        }
+    }
     out.pages.sort_by { a, b => std.text.cmp(a.path, b.path) }
     out.lists.sort()
     out.dirs.sort_by { a, b => std.text.cmp(a, b) }

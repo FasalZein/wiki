@@ -24,19 +24,33 @@ pub struct Page {
     suggested_to: str,
     suggested_base: str,
     suggested_at: str,
+    suggested_by: str,
     data: std.json.Value,
     body: str,
 }
 
 /// Who did something, and when. Both are empty when the header does not say. `text` is the digest of the page
-/// that somebody checked, without the `verified` key itself.
+/// that somebody checked, without the `verified` key itself. `via` is the agent that passed on the yes of the owner,
+/// and `said` are the owner's words. `was` is the digest of the text that somebody saw, when `move` repaired a link since.
 @derive(std.Json, std.Eq)
-pub struct Stamp { by: str = "", at: str = "", @std.Json(omit_empty: true) text: str = "" }
+pub struct Stamp {
+    by: str = "",
+    at: str = "",
+    @std.Json(omit_empty: true) text: str = "",
+    @std.Json(omit_empty: true) via: str = "",
+    @std.Json(omit_empty: true) said: str = "",
+    @std.Json(omit_empty: true) was: str = "",
+}
 
 pub const UNVERIFIED: str = "unverified"
 pub const MACHINE: str = "machine-confirmed"
+/// The owner said yes in a talk with an agent, and the agent passed it on.
+pub const SAID: str = "owner-said"
 pub const OWNER: str = "owner-reviewed"
 pub const CHANGED: str = "changed-since-check"
+
+/// How much a kind of check counts.
+fn worth(trust: str) -> u64 { if trust == OWNER { 4 } else if trust == SAID { 3 } else if trust == MACHINE { 2 } else if trust == CHANGED { 1 } else { 0 } }
 
 /// The entries of a value that is either one item or a list of items.
 fn items_of(data: std.json.Value, key: str) -> Vec<std.json.Value> {
@@ -48,14 +62,45 @@ fn items_of(data: std.json.Value, key: str) -> Vec<std.json.Value> {
     out
 }
 
-fn stamp_of(v: std.json.Value) -> Stamp { Stamp { by: text_field(v, "by"), at: text_field(v, "at"), text: text_field(v, "text") } }
+/// The one entry of a check or a writer. Only the entry of a person holds a yes that an agent passed on, so nobody else can show one.
+fn stamp_of(v: std.json.Value) -> Stamp {
+    let s = whole_stamp(v)
+    if !is_human(s.by) { s.via = ""; s.said = "" }
+    s
+}
+
+/// True when an entry that names no person holds words of the owner.
+pub fn has_false_yes(page: Page) -> bool {
+    items_of(page.data, "verified").any({ v => { let s = whole_stamp(v); !is_human(s.by) && !(s.via.is_empty() && s.said.is_empty()) } })
+}
+
+fn whole_stamp(v: std.json.Value) -> Stamp { Stamp { by: text_field(v, "by"), at: text_field(v, "at"), text: text_field(v, "text"), via: text_field(v, "via"), said: text_field(v, "said"), was: text_field(v, "was") } }
+
+/// A sign that nobody sees: a blank, or one of the marks without a width.
+fn is_unseen(c: u32) -> bool { is_space(c) || (c >= 0x2000 && c <= 0x200F) || c == 0x202F || c == 0x2060 || c == 0x3000 || c == 0xFEFF }
+
+/// True for a text in which there is nothing to read.
+pub fn is_blank(s: str) -> bool {
+    for c in s.chars() { if !is_unseen(c) { return false } }
+    true
+}
+
+/// True for `agent/NAME`, with a plain name.
+pub fn is_agent(by: str) -> bool {
+    if !by.starts_with("agent/") || by.len() == 6 { return false }
+    for i in 6..by.len() {
+        let c = by.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
 
 /// True for a name that says a person approved, also with other case or blanks: a reader in Obsidian
 /// would take `Human: owner` for the owner.
 pub fn is_human(by: str) -> bool {
     let plain = ""
     for c in by.chars() {
-        if is_space(c) || (c >= 0x2000 && c <= 0x200F) || c == 0x202F || c == 0x2060 || c == 0x3000 || c == 0xFEFF { continue }
+        if is_unseen(c) { continue }
         if plain.len() > 8 { break }
         plain.push(if c < 128 { std.text.ascii_lower_str(std.text.from_utf8_lossy([c.to_u8()])) } else { "?" })
     }
@@ -74,16 +119,15 @@ pub fn read_page(text: str) -> Page fails { Problem } {
     for v in items_of(data, "verified") {
         let s = stamp_of(v)
         if s.by.is_empty() { continue }
-        let kind = if is_human(s.by) { OWNER } else { MACHINE }
-        if kind == OWNER { owned = true }
+        let kind = if !is_human(s.by) { MACHINE } else if s.via.is_empty() && s.said.is_empty() { OWNER } else { SAID }
+        if kind != MACHINE { owned = true }
         // An entry without a digest comes from another program or an older page, and nobody can test it.
         if !s.text.is_empty() {
             if now.is_empty() { now = seal_of(text) }
             if s.text != now { kind = CHANGED; outdated = s.by.clone() }
         }
-        // The owner counts most, then a check of this text. Among equals the latest counts. Times of one form sort as text.
-        let better = trust == UNVERIFIED || (trust == CHANGED && kind != CHANGED) || (trust == MACHINE && kind == OWNER)
-        if better || (trust == kind && std.text.cmp(verified.at, s.at) is .Less) { verified = s; trust = kind }
+        // Among equals the latest counts. Times of one form sort as text.
+        if worth(kind) > worth(trust) || (trust == kind && std.text.cmp(verified.at, s.at) is .Less) { verified = s; trust = kind }
     }
     let generated = Stamp {}
     if data.get_view("generated") is .Some(g) { generated = stamp_of(g) }
@@ -99,12 +143,13 @@ pub fn read_page(text: str) -> Page fails { Problem } {
     let to = ""
     let base = ""
     let at = ""
-    if data.get_view("suggested") is .Some(s) { to = text_field(s, "to"); base = text_field(s, "base"); at = text_field(s, "at") }
+    let by = ""
+    if data.get_view("suggested") is .Some(s) { to = text_field(s, "to"); base = text_field(s, "base"); at = text_field(s, "at"); by = text_field(s, "by") }
     Page {
         kind: text_field(data, "type"), title: text_field(data, "title"), description: text_field(data, "description"),
         status: text_field(data, "status"), trust, outdated, owned, verified, generated, stale_after: text_field(data, "stale_after"),
         superseded_by: text_field(data, "superseded_by"), applies_to, sources, asked_as,
-        suggested_to: to, suggested_base: base, suggested_at: at, data, body: note.body.clone(),
+        suggested_to: to, suggested_base: base, suggested_at: at, suggested_by: by, data, body: note.body.clone(),
     }
 }
 

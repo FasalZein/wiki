@@ -1,0 +1,168 @@
+namespace wiki
+
+// The skill that tells an agent how to use this program. Its files are part of the program.
+
+/// One file of an installed skill, and the digest of the text that the program wrote.
+@derive(std.Json, std.Eq)
+struct SkillFile { path: str, digest: str }
+
+/// What the program notes in a folder that it installed. It proves later that nobody changed the files.
+@derive(std.Json)
+struct SkillSeal { version: str, files: Vec<SkillFile> }
+
+const SKILL_SEAL: str = ".wiki-skill.json"
+
+/// One folder with the skill. `state` is `new`, `updated`, `replaced`, `unchanged`, or `linked` for a link to another of the folders.
+/// `kept` is where the folder went that was there before.
+@derive(std.Json)
+pub struct SkillPlace { path: str, state: str, @std.Json(omit_empty: true) kept: str = "" }
+
+fn skill_files() -> Vec<SkillFile> {
+    let out: Vec<SkillFile> = []
+    for f in SKILL_FILES { out.push(SkillFile { path: f.0.clone(), digest: digest(std.bytes.of_str(f.1)) }) }
+    out
+}
+
+pub fn skill_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for f in SKILL_FILES { out.push(f.0.clone()) }
+    out
+}
+
+/// The text of one file of the skill; without a name that of SKILL.md.
+pub fn skill_text(name: str) -> str fails { Failure } {
+    let want = if name.is_empty() { "SKILL.md" } else { name.clone() }
+    for f in SKILL_FILES { if f.0 == want { return f.1.clone() } }
+    fail refuse("not_found", "The skill has no file $want. It has ${std.text.join(skill_names(), ", ")}")
+}
+
+/// The skills folders of the agents: the shared one, and that of Claude Code. Empty when nobody has a home.
+fn skills_folders() -> Vec<str> needs { std.sys.Env } {
+    let base = home()
+    if is_full(base) { [native("$base/.agents/skills"), native("$base/.claude/skills")] } else { [] }
+}
+
+fn kind_at(path: str) -> Entry needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return .Missing }
+    match st.kind { .Symlink => .Link, .File => .File, .Dir => .Dir, .Other => .Other }
+}
+
+/// What the program noted in a folder; `.None` when it did not install the skill there.
+fn read_seal(dir: str) -> Option<SkillSeal> needs { std.sys.Fs } {
+    if !(kind_at("$dir/$SKILL_SEAL") is .File) { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read("$dir/$SKILL_SEAL") else { return .None }
+    let .Ok(seal) = try std.json.decode<SkillSeal>(std.text.from_utf8_lossy(bytes)) else { return .None }
+    // A repository can bring such a note along. Only files inside the folder count, each with a digest.
+    if seal.files.any({ f => f.digest.is_empty() || !is_inside(f.path) }) { return .None }
+    .Some(seal)
+}
+
+/// True for a relative path that stays in its folder on every system.
+fn is_inside(path: str) -> bool {
+    if path.contains("\\") || path.contains(":") || path.contains("\0") { return false }
+    !path.split("/").any({ p => p.is_empty() || p == "." || p == ".." })
+}
+
+fn sum_of(file: str) -> str needs { std.sys.Fs } { match (try std.sys.Fs.read(file)) { .Ok(b) => digest(b), .Err(_) => "" } }
+
+/// Adds everything below `dir` that a person made or changed. `ours` are the texts that the program writes or wrote.
+fn foreign(dir: str, inside: str, ours: Vec<SkillFile>, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(if inside.is_empty() { dir.clone() } else { "$dir/$inside" })? {
+        let path = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
+        if path == SKILL_SEAL || e.name == ".DS_Store" || e.name.contains(".blood-tmp-") { continue }
+        if e.kind is .Dir { foreign(dir, path, ours, mut out)?; continue }
+        if !ours.any({ f => f.path == path }) { out.push("$path is not from this program"); continue }
+        let sum = if e.kind is .File { sum_of("$dir/$path") } else { "" }
+        if !ours.any({ f => f.path == path && f.digest == sum }) { out.push("$path was changed") }
+    }
+}
+
+/// Why the program does not write into this folder; empty when it can.
+fn skill_faults(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match kind_at(dir) {
+        .Missing => [],
+        .Dir => {
+            let ours = skill_files()
+            if read_seal(dir) is .Some(seal) { for f in seal.files { ours.push(SkillFile { path: f.path.clone(), digest: f.digest.clone() }) } }
+            let out: Vec<str> = []
+            foreign(dir, "", ours, mut out)?
+            out
+        }
+        .Link => ["it is a link"],
+        _ => ["it is no folder"],
+    }
+}
+
+/// True when `dir` is a link to one of the real folders among `dirs`.
+fn links_to_one(dir: str, dirs: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !(kind_at(dir) is .Link) { return false }
+    let .Ok(to) = try full_folder(dir) else { return false }
+    for d in dirs { if d != dir && kind_at(d) is .Dir { if (try full_folder(d)) is .Ok(real) { if real == to { return true } } } }
+    false
+}
+
+/// Writes the skill into `to`, or into the folders where the agents look. Every folder is looked at before anything is
+/// written. What a person made or changed stays, unless `replace`; then it moves out of the skills folder.
+pub fn install_skill(to: str, replace: bool) -> Vec<SkillPlace> needs { std.sys.Fs, std.sys.Env } fails { Failure, std.sys.IoError } {
+    let dirs: Vec<str> = []
+    for d in (if to.is_empty() { skills_folders() } else { [to.clone()].to_vec() }) { dirs.push(native("$d/wiki")) }
+    if dirs.is_empty() { fail refuse("usage", "Set HOME, or name the skills folder with --to DIR") }
+    let bad: Vec<str> = []
+    for d in dirs { if !links_to_one(d, dirs) { let why = skill_faults(d)?; if !why.is_empty() { bad.push("$d: ${std.text.join(why, ", ")}") } } }
+    if !bad.is_empty() && !replace { fail refuse("exists", "Nothing was written, because somebody made or changed what is there. ${std.text.join(bad, ". ")}. With --replace the program moves it out of the skills folder and writes its own") }
+    let out: Vec<SkillPlace> = []
+    for d in dirs {
+        if links_to_one(d, dirs) { out.push(SkillPlace { path: d.clone(), state: "linked" }); continue }
+        let one = SkillPlace { path: d.clone(), state: if kind_at(d) is .Missing { "new" } else { "unchanged" } }
+        if !skill_faults(d)?.is_empty() { one.kept = set_aside(d)?; one.state = "replaced" }
+        if write_skill(d)? && one.state == "unchanged" { one.state = "updated" }
+        out.push(one)
+    }
+    out
+}
+
+/// Moves a folder, file or link out of the skills folder, so that no agent reads it as a second skill.
+fn set_aside(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skills = full_folder(folder_above(dir) ?? ".")?
+    let above = folder_above(skills) ?? skills
+    let n: u64 = 1
+    let to = native("$above/wiki-skill-old")
+    while !(kind_at(to) is .Missing) { n += 1; to = native("$above/wiki-skill-old-$n") }
+    std.sys.Fs.rename(dir, to)?
+    to
+}
+
+/// Writes what is missing or old, and says whether that was anything. The note comes last: after a crash every file
+/// has a text of this program, so the next call goes on.
+fn write_skill(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = skill_files()
+    let before: Vec<SkillFile> = match read_seal(dir) { .Some(s) => s.files.clone(), .None => [] }
+    let changed = false
+    for i in 0..files.len() {
+        let file = "$dir/${files[i].path}"
+        if sum_of(file) == files[i].digest { continue }
+        std.sys.Fs.make_dir_all(std.path.parent(slashes(file)) ?? dir)?
+        std.sys.Fs.write_durable(file, std.bytes.of_str(SKILL_FILES[i].1), .Stable)?
+        changed = true
+    }
+    for f in before {
+        if files.any({ g => g.path == f.path }) || !(inspect(dir, f.path) is .File) || sum_of("$dir/${f.path}") != f.digest { continue }
+        std.sys.Fs.remove("$dir/${f.path}")?
+        changed = true
+    }
+    if before != files {
+        std.sys.Fs.write_durable("$dir/$SKILL_SEAL", std.bytes.of_str("${std.json.encode(SkillSeal { version: VERSION.clone(), files })}\n"), .Stable)?
+        changed = true
+    }
+    changed
+}
+
+/// One warning when an installed skill has other texts than this program.
+pub fn old_skills() -> Vec<Problem> needs { std.sys.Fs, std.sys.Env } {
+    let old: Vec<str> = []
+    for d in skills_folders() {
+        let dir = native("$d/wiki")
+        if read_seal(dir) is .Some(seal) { if seal.files != skill_files() { old.push("$dir (version ${seal.version})") } }
+    }
+    if old.is_empty() { [] } else { [warning("", "skill.version", "The installed skill comes from another version of this program, which is $VERSION: ${std.text.join(old, ", ")}. Run \"wiki skill --install\"")] }
+}

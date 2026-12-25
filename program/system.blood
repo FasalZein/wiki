@@ -32,6 +32,12 @@ fn plain_prefix(full: str) -> str {
 /// The home folder. Windows calls it USERPROFILE.
 pub fn home() -> str needs { std.sys.Env } { first_set(if on_windows() { ["HOME", "USERPROFILE"] } else { ["HOME"] }) }
 
+/// A folder for the files of programs: the one in the variable, or else `inside` in the home folder.
+pub fn user_folder(variable: str, inside: str) -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var(variable) ?? ""
+    if own.is_empty() { "${home()}/$inside" } else { own }
+}
+
 /// The name of the user's account. Windows calls it USERNAME.
 pub fn user_name() -> str needs { std.sys.Env } { first_set(if on_windows() { ["USER", "USERNAME"] } else { ["USER"] }) }
 
@@ -67,12 +73,15 @@ pub fn system_fault(path: str) -> str {
 }
 
 /// The line that lets every later command find the wiki, for the shell that people have here.
-pub fn vault_line(root: str) -> str { if on_windows() { "setx WIKI_VAULT ${powershell_word(root)}" } else { "export WIKI_VAULT=${shell_word(root)}" } }
+pub fn vault_line(root: str) -> str { "${if on_windows() { "setx WIKI_VAULT " } else { "export WIKI_VAULT=" }}${shown_folder(root)}" }
+
+/// A folder as somebody types it here.
+fn shown_folder(root: str) -> str { if on_windows() { powershell_word(root) } else { shell_word(root) } }
 
 /// What to do with that line.
 pub fn vault_line_help() -> str {
-    if on_windows() { "Tell Windows where it is. Run this line in PowerShell once, and open a new window:" }
-    else { "Tell your shell where it is. Put this line into ~/.zshrc or ~/.bashrc, and open a new terminal:" }
+    if on_windows() { "This line in PowerShell chooses it for every new window, before any default wiki:" }
+    else { "This line in ~/.zshrc or ~/.bashrc chooses it for every new terminal, before any default wiki:" }
 }
 
 /// The signs that end a text in quotes in PowerShell. Two of them stand for one.
@@ -131,9 +140,13 @@ const GIT_STEPS: [str; 8] = ["check-attr", "commit", "init", "ls-files", "ls-tre
 const GIT_OPTIONS: [str; 16] = ["-q", "-z", "-r", "--add", "--remove", "--only", "--eol", "--name-only", "--porcelain=v1", "--no-renames", "--untracked-files=all",
     "--local-env-vars", "--is-inside-work-tree", "--show-prefix", "--show-toplevel", "--pathspec-file-nul"]
 
+/// The question who makes a commit. Git answers it with a failure when nobody told it.
+const ASK_NAME: str = "-c user.useConfigOnly=true var GIT_COMMITTER_IDENT"
+
 /// True for a Git command as this program writes it. Git can start other programs, for example through an alias
 /// or an editor, so the process in between takes nothing else from its caller.
 fn own_git(args: Vec<str>) -> bool {
+    if args == ASK_NAME.split(" ") { return true }
     let i: u64 = 0
     if args.len() > 2 && args[0] == "-c" && args[1] == "commit.gpgSign=false" { i = 2 }
     if i == args.len() { return false }

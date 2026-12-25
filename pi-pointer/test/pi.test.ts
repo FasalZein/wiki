@@ -42,8 +42,8 @@ let runs = 0;
 type Step = [tool: string, args: Record<string, unknown>];
 
 /** Runs the calls in a new Pi session, or in the one of `sessions`, and returns the text of each result. */
-function session(steps: Step[], vault = join(base, "vault"), sessions = join(base, "sessions-" + ++runs)): string[] {
-	const env: NodeJS.ProcessEnv = { ...process.env, WIKI_VAULT: vault, POINTER_SCRIPT: JSON.stringify(steps), PI_OFFLINE: "1" };
+function session(steps: Step[], vault = join(base, "vault"), sessions = join(base, "sessions-" + ++runs), config = join(base, "no-config")): string[] {
+	const env: NodeJS.ProcessEnv = { ...process.env, WIKI_VAULT: vault, XDG_CONFIG_HOME: config, POINTER_SCRIPT: JSON.stringify(steps), PI_OFFLINE: "1" };
 	for (const name of Object.keys(env)) if (name.startsWith("PI_SUBAGENT")) delete env[name];
 	const seen = lines(sessions).length;
 	const run = spawnSync("pi", ["-p", "--agent-dir", join(base, "agent"), "--session-dir", sessions, "--continue",
@@ -94,6 +94,24 @@ test("a script reads the file unchanged, and the model gets the lines after the 
 
 test("a file in a linked worktree counts as a file of its repository", () => {
 	assert.deepEqual(session([["read", { path: join(tree, "src/locks/a.ts") }]]).map(pointers), [[LOCKS]]);
+});
+
+test("without WIKI_VAULT the default wiki counts, and a wrong file changes nothing", () => {
+	const seen = (vault: string, config: string) => session([["read", { path: "src/locks/a.ts" }]], vault, undefined, join(base, config)).map(pointers);
+	put("config/wiki/vault", "\uFEFF" + join(base, "vault") + "\r\n");
+	put("config-2/wiki/vault", join(base, "vault") + "\nmore\n");
+	put("config-3/wiki/vault", "vault\n");
+	assert.deepEqual(seen("", "config"), [[LOCKS]]);
+	assert.deepEqual(seen(join(base, "none"), "config"), [[]]);
+	for (const config of ["config-2", "config-3"]) assert.deepEqual(seen("", config), [[]]);
+});
+
+test("a user's note with the name of a list counts with the simple rules only, as in the program", () => {
+	for (const [rules, want] of [["simple", ["Wiki page: Start (index.md)"]], ["strict", []]] as const) {
+		put(rules + "/wiki.yaml", "# The rules.\nrules: " + rules + "\n");
+		put(rules + "/index.md", page("Start", 'applies_to: ["demo:other.ts"]'));
+		assert.deepEqual(session([["read", { path: "other.ts" }]], join(base, rules)).map(pointers), [want]);
+	}
 });
 
 test("a missing or damaged vault changes nothing", () => {

@@ -12,7 +12,7 @@ const ASKED_AS: u32 = 6
 const BODY: u32 = 7
 
 /// What the index keeps of one page. `target` is where a suggestion wants to go, `links` are the vault
-/// paths it points to, `lengths` has the number of words in each field, and `asked` that of each `asked_as` line.
+/// paths it points to and `names` those in its `[[links]]`, `lengths` has the number of words in each field, and `asked` that of each `asked_as` line.
 pub struct Doc {
     path: str,
     size: u64,
@@ -27,6 +27,7 @@ pub struct Doc {
     target: str,
     applies_to: Vec<str>,
     links: Vec<str>,
+    names: Vec<str>,
     lengths: [u32; 8],
     asked: Vec<u32>,
 }
@@ -135,14 +136,14 @@ pub fn read_doc(mut fresh: Fresh, id: u32, file: FileStat, digest: str, text: st
     let doc = Doc {
         path: file.path.clone(), size: file.size, mtime: file.mtime, digest: digest.clone(),
         kind: "", status: "", trust: UNVERIFIED, title: "", description: "", stale_after: "", target: "",
-        applies_to: [], links: [], lengths: [0, 0, 0, 0, 0, 0, 0, 0], asked: [],
+        applies_to: [], links: [], names: [], lengths: [0, 0, 0, 0, 0, 0, 0, 0], asked: [],
     }
     // The file name is a second title: people and links use it, often with words that the title says differently.
     count_words(mut fresh, id, mut doc, FILE_NAME, file_name(file.path))
     let .Ok(page) = try read_page(text) else {
         count_words(mut fresh, id, mut doc, BODY, text)
         // A note without a header still links to others.
-        if (try read_any(text, false)) is .Ok(plain) { doc.links = local_links(file.path, plain, outline(text)) }
+        if (try read_any(text, false)) is .Ok(plain) { let shape = outline(text); doc.links = local_links(file.path, plain, shape); doc.names = names_in(shape) }
         return doc
     }
     doc.kind = page.kind.clone()
@@ -169,6 +170,7 @@ pub fn read_doc(mut fresh: Fresh, id: u32, file: FileStat, digest: str, text: st
     }
     for line in page.asked_as { count_line(mut fresh, id, mut doc, line) }
     doc.links = local_links(if doc.target.is_empty() { file.path.clone() } else { doc.target.clone() }, page, shape)
+    doc.names = names_in(shape)
     count_words(mut fresh, id, mut doc, BODY, page.body)
     doc
 }
@@ -188,7 +190,7 @@ pub struct Index {
 }
 
 /// "BLWIKI" and the version of the format. Raise it with every change of what the file holds or means.
-const MAGIC: u64 = 0x3630_494B_4957_4C42
+const MAGIC: u64 = 0x3830_494B_4957_4C42
 const HEAD: u64 = 48
 
 @derive(Copy)
@@ -274,7 +276,7 @@ pub fn Index.decode(move data: Vec<u8>) -> Index fails { BadIndex } {
                 path: take_text(b, mut r)?, size, mtime, digest: take_text(b, mut r)?, kind: take_text(b, mut r)?,
                 status: take_text(b, mut r)?, trust: take_text(b, mut r)?, title: take_text(b, mut r)?,
                 description: take_text(b, mut r)?, stale_after: take_text(b, mut r)?, target: take_text(b, mut r)?,
-                applies_to: take_list(b, mut r)?, links: take_list(b, mut r)?, lengths, asked,
+                applies_to: take_list(b, mut r)?, links: take_list(b, mut r)?, names: take_list(b, mut r)?, lengths, asked,
             })
         }
     }
@@ -338,6 +340,7 @@ pub fn merge(old: Index, moved: Vec<u32>, docs: Vec<Doc>, fresh: Fresh) -> Vec<u
         put_text(mut records, d.target)
         put_list(mut records, d.applies_to)
         put_list(mut records, d.links)
+        put_list(mut records, d.names)
     }
     let added = fresh.ids.keys_view()
     let order: Vec<u64> = Vec.with_capacity(added.len)

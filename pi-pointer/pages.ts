@@ -1,5 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { parsePattern, type RepoPath } from "./match.ts";
 
@@ -13,7 +15,22 @@ export interface Page {
 // Pages in these places never answer for a file. Dot folders are skipped too.
 const SKIP = new Set(["archive", "inbox", "node_modules", "assets"]);
 const GENERATED = /^(index|runbooks)\.md$|^projects\/[^/]+\/index\.md$/;
+// With these rules a user's note can have such a name. A list of the program names no files, so it never counts.
+const SIMPLE = /^rules:\s*["']?simple\b/m;
 const AT_ONCE = 8;
+
+/** The wiki that the program takes without --vault: WIKI_VAULT, else the path in the default file. */
+export function vaultFolder(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	if (env.WIKI_VAULT) return resolve(env.WIKI_VAULT);
+	const base = env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config");
+	if (!isAbsolute(base)) return undefined;
+	try {
+		const lines = readFileSync(join(base, "wiki/vault"), "utf8").replace(/^\uFEFF/, "").split("\n").map((line) => line.trim()).filter(Boolean);
+		return lines.length === 1 && isAbsolute(lines[0]!) ? lines[0] : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 const oneLine = (text: string) => text.replace(/[\s\p{Cc}]+/gu, " ").trim();
 
@@ -34,19 +51,20 @@ function readPage(path: string, text: string): Page | undefined {
 export function pageReader(vault: string): () => Promise<Page[]> {
 	let before = new Map<string, { stamp: string; page: Page | undefined }>();
 
-	async function list(dir: string): Promise<string[]> {
+	async function list(dir: string, simple: boolean): Promise<string[]> {
 		const out: string[] = [];
 		for (const entry of await readdir(join(vault, dir), { withFileTypes: true })) {
 			const path = dir ? dir + "/" + entry.name : entry.name;
 			if (entry.isDirectory()) {
-				if (!entry.name.startsWith(".") && !SKIP.has(entry.name)) out.push(...(await list(path).catch(() => [])));
-			} else if (entry.isFile() && path.endsWith(".md") && !GENERATED.test(path)) out.push(path);
+				if (!entry.name.startsWith(".") && !SKIP.has(entry.name)) out.push(...(await list(path, simple).catch(() => [])));
+			} else if (entry.isFile() && path.endsWith(".md") && (simple || !GENERATED.test(path))) out.push(path);
 		}
 		return out;
 	}
 
 	return async () => {
-		const files = (await list("")).sort();
+		const simple = SIMPLE.test(await readFile(join(vault, "wiki.yaml"), "utf8").catch(() => ""));
+		const files = (await list("", simple)).sort();
 		const now: typeof before = new Map();
 		const queue = files.values();
 		const work = async () => {

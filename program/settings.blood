@@ -24,3 +24,47 @@ pub fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { Failure
     if rules != "strict" && rules != "simple" { fail refuse("settings", "\"rules\" in $SETTINGS must be strict or simple") }
     Settings { strict: rules == "strict" }
 }
+
+/// The file with the path of the default wiki, for callers that name none; empty when there is no place for it.
+/// It is the same place on every system, next to that of the search index.
+pub fn default_file() -> str needs { std.sys.Env } {
+    let base = user_folder("XDG_CONFIG_HOME", ".config")
+    if !is_full(base) || base == "/.config" { "" } else { native("$base/wiki/vault") }
+}
+
+/// The path in the default file as somebody wrote it; empty without the file.
+fn default_line(file: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if file.is_empty() || (try std.sys.Fs.stat(file)) is .Err(_) { return "" }
+    let read: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = read else { fail refuse("settings", "$file names the default wiki, and cannot be read") }
+    let lines: Vec<str> = []
+    for l in without_mark(text).lines() { if !l.trim().is_empty() { lines.push(l.trim()) } }
+    if lines.len() != 1 || !is_full(lines[0]) { fail refuse("settings", "$file must hold one line, the full path of the default wiki. \"wiki init DIR --default\" writes it") }
+    lines[0].clone()
+}
+
+/// The default wiki; empty when nobody chose one. A path that is no wiki is refused here, where the file can be named.
+pub fn default_vault() -> str needs { std.sys.Fs, std.sys.Env } fails { Failure } {
+    let file = default_file()
+    let dir = default_line(file)?
+    if dir.is_empty() || is_wiki(slashes(dir)) { return dir }
+    fail refuse("settings", "The default wiki in $file is $dir, and there is no wiki. Choose another with \"wiki init DIR --default\", or give --vault DIR")
+}
+
+/// The default wiki after `init`: the file that names it, the wiki in it, and whether this call wrote it.
+@derive(std.Json)
+pub struct Default { file: str, vault: str, written: bool }
+
+/// Writes the default file when there is none and nobody set WIKI_VAULT, or when `replace` asks for it.
+fn choose_default(root: str, replace: bool) -> Default needs { std.sys.Fs, std.sys.Env } fails { Failure, std.sys.IoError } {
+    let file = default_file()
+    let there = !file.is_empty() && !((try std.sys.Fs.lstat(file)) is .Err(_))
+    if !replace && (there || file.is_empty() || !(std.sys.Env.var("WIKI_VAULT") ?? "").is_empty()) {
+        return Default { file, vault: (try default_line(file)).ok() ?? "", written: false }
+    }
+    if file.is_empty() { fail refuse("settings", "There is no place for the default wiki. Set HOME or XDG_CONFIG_HOME") }
+    if root.trim() != root || root.lines().len() != 1 { fail refuse("settings", "This path cannot be the default wiki, because it does not fit on one line") }
+    std.sys.Fs.make_dir_all(folder_above(file) ?? ".")?
+    std.sys.Fs.write_atomic(file, std.bytes.of_str("$root\n"))?
+    Default { file, vault: root.clone(), written: true }
+}

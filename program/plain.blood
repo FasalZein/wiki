@@ -8,6 +8,9 @@ fn joined(parts: Vec<str>) -> str {
     std.text.join(out, ", ")
 }
 
+/// At most five of the names, and how many there are besides.
+fn some_of(all: Vec<str>) -> str { if all.len() <= 5 { std.text.join(all, ", ") } else { "${std.text.join(all.slice(0, 5), ", ")} and ${all.len() - 5} more" } }
+
 fn count_of(n: u64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
 
 /// One line for each problem, errors first.
@@ -39,17 +42,34 @@ pub fn plain_outside(name: str, ok: bool, error: str, lines: Vec<str>) -> str {
     "\n$name, not checked by anybody:\n${if ok { "" } else { "Failed: $error\n" }}${std.text.join(lines, "")}"
 }
 
+/// How an approval of the owner came.
+fn plain_yes(s: Stamp) -> str {
+    if s.via.is_empty() && s.said.is_empty() { "The owner approved it (${s.at})" } else { "The owner said yes to ${s.via} (${s.at}): ${std.json.encode(s.said)}" }
+}
+
 pub fn plain_shown(s: Shown) -> str {
     let out = "${s.path}\n${joined([s.kind.clone(), s.status.clone(), s.trust.clone(), std.text.join(s.notes, ", ")])}\n"
     if s.age_days is .Some(n) { out.push("Checked or written ${if n <= 0 { "today" } else { "${count_of(n.to_u64(), "day")} ago" }}\n") }
     if !s.superseded_by.is_empty() { out.push("Replaced by ${s.superseded_by}\n") }
+    if s.verified.by.len() > 0 && !s.verified.said.is_empty() { out.push("${plain_yes(s.verified)}\n") }
     for l in s.backlinks { out.push("Linked from ${l.path}\n") }
     "${out}Digest ${s.digest}\n\n${s.markdown}${if s.markdown.ends_with("\n") { "" } else { "\n" }}"
 }
 
 pub fn plain_written(w: Written) -> str {
+    let more = if w.pages.is_empty() { "" } else { "Links repaired in ${std.text.join(w.pages, ", ")}\n" }
     let what = if !w.changed { "No change in" } else if w.path.starts_with("inbox/") { "Waits as" } else { "Stored" }
-    "$what ${w.path}${if w.status == "draft" { " (draft)" } else { "" }}\n${plain_problems(w.warnings)}"
+    "$what ${w.path}${if w.status == "draft" { " (draft)" } else { "" }}\n$more${plain_problems(w.warnings)}"
+}
+
+pub fn plain_skill(all: Vec<SkillPlace>) -> str {
+    let out = ""
+    for p in all {
+        let what = if p.state == "unchanged" { "Up to date" } else if p.state == "linked" { "A link to the same skill" } else { "Written" }
+        out.push("$what: ${p.path}\n")
+        if !p.kept.is_empty() { out.push("    What was there is now in ${p.kept}\n") }
+    }
+    out
 }
 
 pub fn plain_check(r: CheckReport) -> str {
@@ -61,7 +81,7 @@ pub fn plain_check(r: CheckReport) -> str {
 pub fn plain_inbox(all: Vec<Suggestion>) -> str {
     let out = if all.is_empty() { "Nothing waits.\n" } else { "" }
     for s in all {
-        out.push("${s.title}  (${s.path})\n    for ${s.target}, ${joined([s.kind.clone(), s.change.clone(), if s.needs_owner { "needs the owner" } else { "" }, s.problem.clone()])}\n    Digest ${s.digest}\n\n")
+        out.push("${s.title}  (${s.path})\n    for ${s.target}, ${joined([s.kind.clone(), s.change.clone(), if s.needs_owner { "needs the owner" } else { "" }, s.problem.clone()])}\n${match s.approval { .Some(a) => "    The page now: ${plain_yes(a)}\n", .None => "" }}    Digest ${s.digest}\n\n")
     }
     out
 }
@@ -77,5 +97,12 @@ pub fn plain_cleaned(c: Cleaned) -> str {
 }
 
 pub fn plain_started(s: Started) -> str {
-    "${s.vault} is a wiki now, with the ${s.rules} rules.\n${plain_problems(s.warnings)}\n${vault_line_help()}\n\n    ${s.export}\n\nThen make a page:\n\n    wiki new \"My first page\" --about \"What it tells\" --text \"The text\"\n"
+    let start = if s.created.is_empty() { "${s.vault} is a wiki already, with the ${s.rules} rules.\n" } else { "${s.vault} is a wiki now, with the ${s.rules} rules.\n" }
+    if !s.why.is_empty() { start.push("${s.why}.\n") }
+    let d = s.default
+    if d.written { start.push("It is the default wiki, so every command finds it. That stands in ${d.file}.\n") }
+    else if !d.vault.is_empty() && d.vault != s.vault { start.push("The default wiki stays ${d.vault}. Choose this one with: wiki init ${shown_folder(s.vault)} --default\n") }
+    // A command without a wiki would write into the default one.
+    let which = if d.vault.is_empty() || d.vault == s.vault { "" } else { " --vault ${shown_folder(s.vault)}" }
+    "$start${plain_problems(s.warnings)}\n${vault_line_help()}\n\n    ${s.export}\n\nThen make a page:\n\n    wiki$which new \"My first page\" --about \"What it tells\" --text \"The text\"\n"
 }

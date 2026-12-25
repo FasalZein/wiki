@@ -175,8 +175,8 @@ test "an index of the version before is refused" {
     let doc = read_doc(mut fresh, 0, FileStat { path: "topics/a.md", size: 1, mtime: 0 }, "", "lock")
     let data = merge(Index.empty(), [], [doc], fresh)
     assert (try Index.decode(data.clone())).is_ok()
-    assert data[6..8].to_vec() == std.bytes.of_str("06")
-    data[7] = '5'
+    assert data[6..8].to_vec() == std.bytes.of_str("08")
+    data[7] = '6'
     assert (try Index.decode(move data)).is_err()
 }
 

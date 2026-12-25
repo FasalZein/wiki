@@ -93,7 +93,7 @@ try {
   assert.equal(ok(run(["accept", wait, "--owner", "--expect", read1])).written.trust, "owner-reviewed");
   assert.equal(existsSync(join(vault, wait)), false);
   const no = ok(run(["suggest", "topics/other.md", "--file", "-"], page("Topic", "Other", "x"))).written.path;
-  assert.match(ok(run(["reject", no, "--reason", "One-off detail"])).written.path, /^archive\/inbox\//);
+  assert.match(ok(run(["reject", no, "--expect", ok(run(["show", no])).page.digest, "--reason", "One-off detail"])).written.path, /^archive\/inbox\//);
   assert.match(run(["lint"]).json.error.message, /Use "check"/);
   // The same page waits once, whatever its time says. A page with other header text is another suggestion.
   const sameText = page("Topic", "Waits", "x"), otherHeader = sameText.replace("status: stable", "status: stable\nasked_as: [port taken]");
@@ -101,7 +101,7 @@ try {
   assert.equal(run(["suggest", "topics/waits.md", "--file", "-"], sameText.replace(/at: 20\d\d/, "at: 2001")).json.error.code, "exists");
   const wait2 = ok(run(["suggest", "topics/waits.md", "--file", "-"], otherHeader)).written.path;
   assert.notEqual(wait1, wait2);
-  for (const p of [wait1, wait2]) ok(run(["reject", p, "--reason", "A test"]));
+  for (const p of [wait1, wait2]) ok(run(["reject", p, "--expect", ok(run(["show", p])).page.digest, "--reason", "A test"]));
   step("suggest, accept, reject");
 
   // Clean moves a replaced page that nothing links to, and keeps one that a live page links to.

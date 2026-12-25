@@ -29,11 +29,6 @@ pub struct Shown {
     markdown: str,
 }
 
-fn title_at(x: Index, path: str) -> str {
-    for d in x.docs { if d.path == path { return shown_title(d) } }
-    ""
-}
-
 /// Picks one section by its heading, without regard to case.
 fn pick_section(body: str, name: str) -> str fails { Failure } {
     let shape = outline(body)
@@ -87,11 +82,14 @@ pub fn show(root: str, x: Index, strict: bool, path: str, section: str) -> Shown
         body = page.body.clone()
     } else { out.notes.push("The header cannot be read") }
     if merge_mark(text) is .Some(_) { out.notes.push(UNMERGED.clone()) }
+    let files = linked_files(root, x)
+    let titles: Map<str, str> = Map.new()
+    for d in x.docs { titles.insert(d.path.clone(), shown_title(d)) }
     for d in x.docs {
         if d.path == path {
             for n in notes_on(d, now) { out.notes.push(n.clone()) }
-            for l in d.links { if l != path { out.links.push(Ref { path: l.clone(), title: title_at(x, l) }) } }
-        } else if d.links.contains(path) { out.backlinks.push(Ref { path: d.path.clone(), title: shown_title(d) }) }
+            for l in pointed(files, d) { if l != path { out.links.push(Ref { path: l.clone(), title: titles.get_cloned(l) ?? "" }) } }
+        } else if points_to(files, d, path) { out.backlinks.push(Ref { path: d.path.clone(), title: shown_title(d) }) }
     }
     out.markdown = if section.is_empty() { text } else { pick_section(body, section)? }
     out

@@ -1,0 +1,762 @@
+namespace wiki
+
+// A page that gets another place. Every link to it, and every relative link in it, is written anew, and nothing
+// else in any text changes. The repair is done on the text and then read back: when a page would say anything
+// else than before, the whole move is refused.
+
+/// The page that moves, with the files of the vault before and after. `leaves` are the last parts of its two places in
+/// small letters. `spelled` holds other spellings that open a file on this computer, with its real path: capital
+/// letters, or an accent in its other form.
+pub struct Moving { old: str, new: str, was: Files, now: Files, leaves: Vec<str>, spelled: Map<str, str> }
+
+pub fn Moving.of(old: str, new: str, files: Vec<str>) -> Moving {
+    let after: Vec<str> = []
+    for f in files { after.push(if f == old { new.clone() } else { f.clone() }) }
+    Moving { old: old.clone(), new: new.clone(), was: Files.of(files), now: Files.of(after), leaves: [last_part(old), last_part(new)], spelled: Map.new() }
+}
+
+/// The real path of the file that a path opens before the move.
+fn Moving.real(m: Moving, path: str) -> str { if m.was.has(path) { path.clone() } else { m.spelled.get_cloned(path) ?? path.clone() } }
+
+/// The path of the file that a path opens after the move.
+fn Moving.opens(m: Moving, path: str) -> str {
+    if m.now.has(path) { return path.clone() }
+    let real = m.real(path)
+    if real == m.old { path.clone() } else { real }
+}
+
+/// Where a link with this path leads before the move, at its place after it.
+fn Moving.goal(m: Moving, path: str) -> str { m.place(m.real(path)) }
+
+/// True for a path without a file that will open the page at its new place.
+fn Moving.wakes(m: Moving, path: str) -> bool { m.real(path) != m.old && !m.was.has(path) && std.text.lower(path) == std.text.lower(m.new) }
+
+/// True for a name that fits no file now and will fit only the page at its new place.
+fn Moving.wakes_name(m: Moving, at: str, name: str) -> bool {
+    !name.is_empty() && m.touches(at, name) && m.meant(at, name).is_empty() && m.now.find(m.place(at), name) == [m.new.clone()]
+}
+
+/// The links and sources of a page that lead nowhere now, and to the page at its new place after the move.
+pub fn Moving.woken(m: Moving, at: str, text: str) -> Vec<str> {
+    let .Ok(page) = try read_any(text, false) else { return [] }
+    let shape = outline(page.body)
+    let out: Vec<str> = []
+    for u in shape.links { if read_link(at, u) is .Local(path) { if m.wakes(path) { out.push(u.clone()) } } }
+    for n in names_in(shape) { if m.wakes_name(at, n) { out.push("[[$n]]") } }
+    for v in header_targets(page) { if !v.is_empty() && m.wakes(header_path(at, v)) { out.push(v.clone()) } }
+    names_once(out)
+}
+
+/// The paths that a name in a `[[link]]` can stand for when no file has its very letters.
+fn Moving.guesses(m: Moving, at: str, name: str) -> Vec<str> {
+    let form = if std.text.lower(name).ends_with(".md") { name.clone() } else { "$name.md" }
+    let out: Vec<str> = [if form.starts_with("/") { form[1..].clone() } else { form.clone() }]
+    if resolve_target(at, form) is .Some(p) { out.push(p.clone()) }
+    if !form.contains("/") { out.push(way_beside(m.old, form)) }
+    out
+}
+
+fn way_beside(path: str, name: str) -> str { resolve_target(path, name) ?? name.clone() }
+
+/// The files that a name fits before the move.
+fn Moving.fits(m: Moving, at: str, name: str) -> Vec<str> {
+    let out = m.was.find(at, name)
+    if !out.is_empty() || m.spelled.is_empty() || is_ascii(name) { return out }
+    for p in m.guesses(at, name) { if m.spelled.get_cloned(p) is .Some(real) { return [real.clone()] } }
+    []
+}
+
+fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128 { return false } }
+    true
+}
+
+/// False for a name whose meaning cannot change: its page stays, and it is not the name of the moved page.
+fn Moving.touches(m: Moving, at: str, name: str) -> bool { at == m.old || m.leaves.any({ l => same_leaf(name, l) }) || !(m.spelled.is_empty() || is_ascii(name)) }
+
+/// Where a file is after the move.
+fn Moving.place(m: Moving, path: str) -> str { if path == m.old { m.new.clone() } else { path.clone() } }
+
+/// Keeps the "./" with which somebody likes to start a relative path.
+fn like(old: str, new: str) -> str { if old.starts_with("./") && !new.starts_with("../") && !new.starts_with("./") { "./$new" } else { new.clone() } }
+
+/// The new destination of a Markdown link in the page at `at`; `.None` when the present one stays right.
+pub fn Moving.url(m: Moving, at: str, url: str) -> Option<str> {
+    let .Local(path) = read_link(at, url) else { return .None }
+    let want = m.goal(path)
+    if read_link(m.place(at), url) is .Local(now) { if m.opens(now) == want { return .None } }
+    let stop = url.len()
+    for i in 0..url.len() { if url.byte(i) == '?' || url.byte(i) == '#' { stop = i; break } }
+    let out = like(url, link_to(way_to(m.place(at), want)))
+    if stop > 0 && url.byte(stop - 1) == '/' && !out.ends_with("/") { out.push("/") }
+    // The rest stays as it is, but for the signs that would end the link.
+    for i in stop..url.len() {
+        let c = url.byte(i)
+        if c == ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '&' || c == '"' || c == '\\' { out.push(link_to(url[i..i + 1])) }
+        else if url.is_char_boundary(i) { out.push(url[i..i + std.text.decode_char(url, i).len]) }
+    }
+    .Some(out)
+}
+
+fn same_files(a: Vec<str>, b: Vec<str>) -> bool {
+    let x = a.clone()
+    let y = b.clone()
+    x.sort()
+    y.sort()
+    x == y
+}
+
+/// The files that a name fits, at their places after the move.
+fn Moving.meant(m: Moving, at: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in m.fits(at, name) { out.push(m.place(f)) }
+    out
+}
+
+/// The new name for a `[[link]]`, like `url`. It stays a bare name when that is enough. A link to another page changes
+/// too when the new place would take its name.
+pub fn Moving.name(m: Moving, at: str, name: str) -> Option<str> {
+    let want = m.meant(at, name)
+    let to = m.place(at)
+    if want.len() != 1 || same_files(m.now.find(to, name), want) { return .None }
+    let whole = want[0].clone()
+    if whole.ends_with(".md") && !std.text.lower(name).ends_with(".md") { whole = whole[0..whole.len() - 3].clone() }
+    let parts = whole.split("/")
+    for one in [parts[parts.len() - 1].clone(), whole.clone()] {
+        if (one == whole || !name.contains("/")) && same_files(m.now.find(to, one), want) { return .Some(one.clone()) }
+    }
+    .None
+}
+
+/// The new value of a source or of `superseded_by`, like `url`. Words that name no file stay as they are.
+pub fn Moving.source(m: Moving, at: str, value: str) -> Option<str> {
+    let path = header_path(at, value)
+    if path.is_empty() || !m.was.has(m.real(path)) { return .None }
+    let to = m.place(at)
+    let want = m.goal(path)
+    if m.opens(header_path(to, value)) == want { return .None }
+    .Some(if value.starts_with("/") { "/$want" } else { like(value, way_to(to, want)) })
+}
+
+fn cannot(why: str) -> Problem { Problem { path: "", rule: "move.link", message: why.clone() } }
+
+/// A part of a Markdown text where the target of a link can stand.
+@derive(Copy)
+struct Spot { from: u64, to: u64, wiki: bool }
+
+/// The next such part. It can also lie in code; only the parser knows.
+fn next_spot(b: str, at: u64) -> Option<Spot> {
+    let n = b.len()
+    for i in at..n {
+        if i + 2 >= n { break }
+        let c = b.byte(i)
+        let d = b.byte(i + 1)
+        let from = i + 2
+        if c == '[' && d == '[' {
+            let to = from
+            while to < n && !(b.byte(to) == '|' || b.byte(to) == '#' || b.byte(to) == ']' || b.byte(to) == '[' || b.byte(to) == '\n' || b.byte(to) == '\\') { to += 1 }
+            if to > from { return .Some(Spot { from, to, wiki: true }) }
+        }
+        if c == ']' && (d == '(' || d == ':') {
+            while from < n && b.byte(from) <= 32 { from += 1 }
+            if from == n { continue }
+            let to = from
+            if b.byte(from) == '<' {
+                while to < n && b.byte(to) != '>' && b.byte(to) != '\n' { to += if b.byte(to) == '\\' { 2 } else { 1 } }
+                to += 1
+            } else {
+                let depth: u64 = 0
+                while to < n && b.byte(to) > 32 {
+                    let e = b.byte(to)
+                    if e == '\\' { to += 2; continue }
+                    if e == '(' { depth += 1 }
+                    if e == ')' { if depth == 0 { break }; depth -= 1 }
+                    to += 1
+                }
+            }
+            to = std.num.min(to, n)
+            if to > from && b.is_char_boundary(to) { return .Some(Spot { from, to, wiki: false }) }
+        }
+    }
+    .None
+}
+
+/// The entry that a probe took the place of. `.None` when it changed nothing, or anything else.
+fn replaced(before: Vec<str>, after: Vec<str>, probe: str) -> Option<str> {
+    if before.len() != after.len() { return .None }
+    let out: Option<str> = .None
+    for i in 0..before.len() {
+        if before[i] == after[i] { continue }
+        if after[i] != probe { return .None }
+        if out is .Some(have) { if have != before[i] { return .None } }
+        out = .Some(before[i].clone())
+    }
+    out
+}
+
+fn all_names(shape: Outline) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in shape.wikilinks { out.push(wiki_name(l)) }
+    out
+}
+
+fn with_part(text: str, s: Spot, part: str) -> str { "${text[0..s.from]}$part${text[s.to..]}" }
+
+/// The name and the headings of a `[[link]]` without a text of its own, as Obsidian shows them.
+fn link_words(target: str) -> str {
+    let out: Vec<str> = []
+    for part in target.split("#") { if !part.trim().is_empty() { out.push(part.trim()) } }
+    std.text.join(out, " > ")
+}
+
+/// The words that a reader sees for a `[[link]]`, as Obsidian shows them: the text after `|`, else the name and the heading.
+fn shown_words(link: str) -> str {
+    let inside = link[2..link.len() - 2].clone()
+    let bar = (try inside.find("|")).ok() ?? inside.len()
+    if bar < inside.len() && !is_blank(inside[bar + 1..]) { return inside[bar + 1..].trim() }
+    link_words(inside[0..bar].clone())
+}
+
+fn all_words(shape: Outline) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in shape.wikilinks { out.push(shown_words(l)) }
+    out
+}
+
+/// How many quotes a line stands in, and its text without their marks.
+fn unquoted(line: str) -> (u64, str) {
+    let n: u64 = 0
+    let rest = line.clone()
+    while rest.trim_start().starts_with(">") { n += 1; rest = rest.trim_start()[1..].clone() }
+    (n, rest)
+}
+
+/// True when a line starts a heading, a list, a block of code or a rule, which ends a table without an empty line.
+fn starts_block(line: str) -> bool {
+    let s = line.trim()
+    let marks: u64 = 0
+    while marks < s.len() && s.byte(marks) == '#' { marks += 1 }
+    if marks > 0 && marks <= 6 && (marks == s.len() || s.byte(marks) == ' ' || s.byte(marks) == '\t') { return true }
+    if s.starts_with("```") || s.starts_with("~~~") { return true }
+    let digits: u64 = 0
+    while digits < s.len() && s.byte(digits) >= '0' && s.byte(digits) <= '9' { digits += 1 }
+    let mark = if digits > 0 && digits < 10 { digits } else { 0 }
+    if mark < s.len() {
+        let c = s.byte(mark)
+        if (if digits > 0 { c == '.' || c == ')' } else { c == '-' || c == '*' || c == '+' }) && (mark + 1 == s.len() || s.byte(mark + 1) == ' ' || s.byte(mark + 1) == '\t') { return true }
+    }
+    let plain = s.replace(" ", "")
+    plain.len() > 2 && ["*", "-", "_"].any({ m => plain.replace(m, "").is_empty() })
+}
+
+/// True when the line at `at` belongs to a table, where `|` alone ends a cell.
+fn in_table(text: str, at: u64) -> bool {
+    let lines = text.split("\n")
+    let n: u64 = 0
+    let from: u64 = 0
+    while n < lines.len() && from + lines[n].len() < at { from += lines[n].len() + 1; n += 1 }
+    if n + 1 < lines.len() && is_table_rule(lines[n + 1]) { return true }
+    let depth = unquoted(lines[n]).0
+    while n > 0 {
+        let (quotes, line) = unquoted(lines[n])
+        if quotes != depth || line.trim().is_empty() || starts_block(line) { return false }
+        n -= 1
+        if is_table_rule(lines[n]) { return unquoted(lines[n]).0 == depth }
+    }
+    false
+}
+
+/// The line under the head of a table, such as `|---|:--|`.
+fn is_table_rule(line: str) -> bool {
+    if !line.contains("-") || !line.contains("|") { return false }
+    for i in 0..line.len() { let c = line.byte(i); if !(c == '-' || c == '|' || c == ':' || c == ' ' || c == '\t' || c == '>' || c == '\r') { return false } }
+    true
+}
+
+/// Puts another name into the `[[link]]` whose name is at `s`. The words that a reader saw stay, as its shown text.
+fn with_name(text: str, s: Spot, name: str) -> str {
+    let .Some(end) = (try text.find_from("]]", s.to)).ok() else { return with_part(text, s, name) }
+    let rest = text[s.to..end].clone()
+    let bar = (try rest.find("|")).ok() ?? rest.len()
+    if bar < rest.len() && !is_blank(rest[bar + 1..]) { return with_part(text, s, name) }
+    let head = rest[0..bar].clone()
+    if head.ends_with("\\") { head = head[0..head.len() - 1].clone() }
+    "${text[0..s.from]}$name$head${if in_table(text, s.from) { "\\|" } else { "|" }}${link_words("${text[s.from..s.to]}$head")}${text[end..]}"
+}
+
+/// The body of the page at `at` with its links repaired. Each part that looks like a target is tried with a word that
+/// is nowhere else: the parser then tells which link it is, and code stays code.
+fn relink_body(m: Moving, at: str, body: str) -> str fails { Problem } {
+    let now = outline(body)
+    let links: Vec<str> = []
+    let names: Vec<str> = []
+    // What changes, as it stands in the text now.
+    let going: Set<str> = Set.new()
+    for u in now.links {
+        let new = m.url(at, u) ?? u.clone()
+        if read_link(at, u) is .Local(path) {
+            let goal = m.goal(path)
+            let led = match read_link(m.place(at), new) { .Local(p) => m.opens(p), _ => "" }
+            if led != goal { fail cannot("The link to $u would lead elsewhere after the move. Write the path of its page into it first") }
+        }
+        if new != u { let _ = going.insert(u.clone()) }
+        links.push(new)
+    }
+    for n in all_names(now) {
+        if n.is_empty() || !m.touches(at, n) { names.push(n.clone()); continue }
+        let to = m.name(at, n) ?? n.clone()
+        let want = m.meant(at, n)
+        // A link that led nowhere may lead to the moved page. One that led to a page never leads elsewhere.
+        if !same_files(m.now.find(m.place(at), to), want) && !m.wakes_name(at, n) { fail cannot("Nobody can tell where [[$n]] leads after the move. Write the path of the page into it first") }
+        if to != n { let _ = going.insert(n.clone()) }
+        names.push(to)
+    }
+    if links == now.links && names == all_names(now) { return body.clone() }
+    let words = all_words(now)
+    let probe = "wiki-probe"
+    while body.contains(probe) { probe.push("x") }
+    let out = body.clone()
+    let from: u64 = 0
+    while next_spot(out, from) is .Some(s) {
+        from = s.from
+        let raw = out[s.from..s.to].clone()
+        if raw.starts_with("https:") || raw.starts_with("http:") || raw.starts_with("#") { continue }
+        // Only a text with signs that Markdown reads in its own way can stand for another one.
+        let plain = if raw.starts_with("<") && raw.ends_with(">") { raw[1..raw.len() - 1].clone() } else { raw.trim() }
+        if !raw.contains("&") && !raw.contains("\\") && !going.contains(plain) { continue }
+        let seen = outline(with_part(out, s, probe))
+        let was = if s.wiki { replaced(all_names(now), all_names(seen), probe) } else { replaced(now.links, seen.links, probe) }
+        let .Some(old) = was else { continue }
+        let new = if s.wiki { m.name(at, old) } else { m.url(at, old) }
+        from = s.to
+        if new is .Some(part) { out = if s.wiki { with_name(out, s, part) } else { with_part(out, s, part) }; from = s.from + part.len(); now = outline(out) }
+    }
+    let end = outline(out)
+    if end.links != links || all_names(end) != names || all_words(end) != words { fail cannot("A link in the text cannot be repaired safely. Write it as [text](path) first") }
+    out
+}
+
+/// The sources and the `superseded_by` of a page.
+fn header_targets(page: Page) -> Vec<str> {
+    let out = page.sources.clone()
+    out.push(page.superseded_by.clone())
+    out
+}
+
+/// Everything else in the header, to compare.
+fn header_rest(page: Page) -> str {
+    let out = without(page.data, ["sources", "superseded_by"])
+    for s in items_of(page.data, "sources") { out.push(without(s, ["resource"])) }
+    out
+}
+
+fn is_plain_path(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '/' || c == '_' || (c == '-' && i > 0)) { return false }
+    }
+    true
+}
+
+/// The page at `at` with the targets in its header repaired.
+fn relink_header(m: Moving, at: str, text: str) -> str fails { Problem } {
+    let page = read_page(text)?
+    let have = header_targets(page)
+    let want: Vec<str> = []
+    for v in have { want.push(m.source(at, v) ?? v.clone()) }
+    if want == have { return text.clone() }
+    let rest = header_rest(page)
+    let out = text.clone()
+    for v in names_once(have) {
+        let .Some(new) = m.source(at, v) else { continue }
+        let from: u64 = 0
+        while (try out.find_from(v, from)).ok() is .Some(k) {
+            let end = match split_note(out) { .Some(s) => s.yaml_to, .None => 0 }
+            if k == 0 || k + v.len() >= end { break }
+            let s = Spot { from: k, to: k + v.len(), wiki: false }
+            let q = out.byte(k - 1)
+            if (q == '"' || q == '\'') && out.byte(s.to) == q { s = Spot { from: k - 1, to: s.to + 1, wiki: false } }
+            let part = if is_plain_path(new) { new.clone() } else { std.json.encode(new) }
+            if s.from < k { part = std.json.encode(new) }
+            let next = with_part(out, s, part)
+            from = k + v.len()
+            let .Ok(seen) = try read_page(next) else { continue }
+            let .Ok(was) = try read_page(out) else { continue }
+            if header_rest(seen) != rest || !(replaced(header_targets(was), header_targets(seen), new) is .Some(_)) { continue }
+            out = next
+            from = s.from + part.len()
+        }
+    }
+    let end = read_page(out)?
+    if header_targets(end) != want || header_rest(end) != rest || end.body != page.body { fail cannot("A source or superseded_by in the header cannot be repaired safely. Write it on a line of its own first") }
+    out
+}
+
+fn names_once(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in all { if !v.is_empty() && !out.contains(v) { out.push(v.clone()) } }
+    out
+}
+
+/// Lets a check of `before` count for `after`, which differs only in the targets of links. A check that does not name
+/// `before` byte for byte stays as it is, so no move makes a changed text a checked one. `was` keeps the digest of
+/// the text that somebody saw.
+fn reseal(before: str, after: str) -> str fails { Problem } {
+    if before == after || split_note(before) is .None { return after.clone() }
+    let page = read_page(before)?
+    let old = seal_of(before)
+    if !items_of(page.data, "verified").any({ v => stamp_of(v).text == old }) { return after.clone() }
+    let new = seal_of(after)
+    let .Some(s) = split_note(after) else { fail cannot("The header cannot be read") }
+    let start = after[0..s.yaml_to].clone()
+    let parts = start.split("text: \"$old\"")
+    let out = parts[0].clone()
+    for i in 1..parts.len() { out.push("text: \"$new\"${if parts[i].starts_with(", was: ") { "" } else { ", was: \"$old\"" }}${parts[i]}") }
+    out.push(after[s.yaml_to..])
+    let end = read_page(out)?
+    if end.trust != page.trust || end.owned != page.owned || end.verified.by != page.verified.by || end.verified.at != page.verified.at || seal_of(out) != new || end.outdated != page.outdated {
+        fail cannot("The check in \"verified\" cannot be kept safely. Write it on one line, as \"accept\" does")
+    }
+    out
+}
+
+/// A text of the vault after the move. `at` is where the page is, or where a suggestion wants to go.
+pub fn relink(m: Moving, at: str, text: str) -> str fails { Problem } {
+    let head = if split_note(text) is .None { text.clone() } else { relink_header(m, at, text)? }
+    let from = match split_note(head) { .Some(s) => s.body, .None => 0 }
+    reseal(text, "${head[0..from]}${relink_body(m, at, head[from..].clone())?}")?
+}
+
+/// One file of a move: the digest of the text that goes away, empty for a new file, and the text that comes.
+/// With `gone` the file is removed.
+@derive(std.Json)
+struct Swap { path: str, before: str, text: str, gone: bool = false }
+
+/// The digest that the file has after the move; empty when it is gone.
+fn Swap.sum(x: Swap) -> str { if x.gone { "" } else { digest(std.bytes.of_str(x.text)) } }
+
+// The life of a move, under the vault lock:
+//   planned: nothing is changed; every file and every rule was looked at
+//   noted: .wiki/move.json holds every new text
+//   done: every file has its new text, and the note is gone
+// A crash leaves it noted. Then `end_move` brings it to its end before any other command reads or writes.
+const NOTE: str = ".wiki/move.json"
+
+/// `ticket` is the note for Git that waits for this move.
+@derive(std.Json)
+struct MoveNote { ticket: str, what: str, by: str, files: Vec<Swap> }
+
+fn put_swap(root: str, x: Swap) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if x.gone { std.sys.Fs.remove("$root/${x.path}")? } else { save(root, x.path, x.text)? }
+}
+
+/// Brings the folders of these files to the disk too, so that no loss of power undoes a new or removed name after the
+/// note is gone.
+fn keep_names(root: str, files: Vec<Swap>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = [""]
+    for x in files {
+        let parts = x.path.split("/")
+        for k in 1..parts.len() { let dir = std.text.join(parts.slice(0, k), "/"); if !dirs.contains(dir) { dirs.push(dir) } }
+    }
+    for d in dirs { if inspect(root, d) is .Dir || d.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder_at(root, d)))? } }
+}
+
+/// Why no move of this program wrote this note; empty when one can have. Git can carry a note into a copy of the wiki,
+/// so nothing in it is trusted: each path must be one that a move writes, with no link on the way to it.
+fn note_fault(root: str, note: MoveNote) -> str needs { std.sys.Fs } {
+    let n = note.files.len()
+    if n < 2 { return "it names no move" }
+    for i in 0..note.ticket.len() { let c = note.ticket.byte(i); if !((c >= '0' && c <= '9') || c == '-') { return "its ticket is not one of this program" } }
+    let (new, old) = (note.files[n - 2].path.clone(), note.files[n - 1].path.clone())
+    if note.what != "move $old to $new" { return "it does not say what moved" }
+    let seen: Set<str> = Set.new()
+    for i in 0..n {
+        let x = note.files[i]
+        let area = area_of(x.path)
+        if !page_place(x.path) || area is .Archive || !other_spelling(root, x.path).is_empty() { return "no move changes ${x.path}" }
+        if !seen.insert(x.path.clone()) { return "it names ${x.path} twice" }
+        // The last file is the old place and the one before it the new one. All others have a text before and after.
+        if x.gone != (i == n - 1) || (x.gone && !x.text.is_empty()) || x.before.is_empty() != (i == n - 2) { return "no move changes ${x.path} like that" }
+        let there = inspect(root, x.path)
+        if !(there is .Missing || there is .File) { return "${x.path} is no regular file, or behind a link" }
+        // The old place can be that of a list, when the user had a note there.
+        if i + 2 >= n && !path_fault(x.path).is_empty() && !(x.gone && is_generated(std.text.ascii_lower_str(x.path))) { return "${x.path} is no place for a page" }
+        if is_generated(x.path) && there is .File && !is_handmade(root, x.path) { return "${x.path} is a list that the program makes" }
+    }
+    ""
+}
+
+/// Ends a move that was cut off. The caller holds the vault lock. A file that somebody changed since then stays as it
+/// is, and one refusal names it.
+fn end_move(root: str) -> Option<Ticket> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
+    let file = "$root/$NOTE"
+    let there = inspect(root, NOTE)
+    if there is .Missing { return .None }
+    check_carried(root)?
+    if !(there is .File) { fail refuse("damaged", "$NOTE is no regular file, or behind a link. Nothing was changed. Remove it, and repeat your call") }
+    let .Ok(note) = try std.json.decode<MoveNote>(std.text.from_utf8_lossy(std.sys.Fs.read(file)?)) else {
+        fail refuse("damaged", "A move was cut off, and its note $NOTE cannot be read. Compare the pages with Git, and remove the note")
+    }
+    let why = note_fault(root, note)
+    if !why.is_empty() { fail refuse("damaged", "The note $NOTE is not one that a move of this program wrote: $why. Nothing was changed. If this wiki is a copy from somebody else, remove the note. Else compare the pages with Git first") }
+    let left: Vec<str> = []
+    for x in note.files {
+        let now = text_sum(root, x.path)
+        if now == x.sum() { continue }
+        if now != x.before || (now.is_empty() && !(inspect(root, x.path) is .Missing)) { left.push(x.path.clone()); continue }
+        put_swap(root, x)?
+    }
+    keep_names(root, note.files)?
+    std.sys.Fs.remove(file)?
+    let paths: Vec<str> = []
+    for x in note.files { paths.push(x.path.clone()) }
+    let t = Ticket.new(note.ticket, note.what, note.by, paths)
+    ready(root, t)
+    if !left.is_empty() { fail refuse("conflict", "\"${note.what}\" was cut off. It is finished now, but these files were changed since and stay as they are: ${std.text.join(left, ", ")}. Repair the links in them, and repeat your call") }
+    .Some(t)
+}
+
+/// Ends and commits a move that was cut off, before a command looks at the vault.
+pub fn recover(p: Place) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
+    let after = After.new()
+    if recover_files(p, mut after)? is .Some(t) { finish(p, t, mut after) }
+}
+
+fn recover_files(p: Place, mut after: After) -> Option<Ticket> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
+    let lock = take_lock(p.root, "write.lock", WAIT_S)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let done = end_move(p.root)?
+    if done is .Some(t) { settle(p, t, mut after) }
+    done
+}
+
+pub fn is_cut_off(root: str) -> bool needs { std.sys.Fs } { !(inspect(root, NOTE) is .Missing) }
+
+/// A move that passed every check. The last file is the old place, and the one before it the new one.
+struct Plan { files: Vec<Swap>, old: Vec<str>, page: Page, warnings: Vec<Problem> }
+
+fn read_whole(root: str, path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let read: Option<str> = try std.sys.Fs.read_text("$root/$path")
+    let .Some(text) = read else { fail refuse("damaged", "Nothing was moved: $path cannot be read, so nobody knows its links") }
+    text
+}
+
+fn relinked(m: Moving, path: str, at: str, text: str) -> str fails { Failure } {
+    relink(m, at, text) catch { e => fail refuse("invalid", "Nothing was moved, because of $path. ${e.message}") }
+}
+
+/// The rules for the new place. What was wrong with the page before does not stop its move.
+fn check_place(p: Place, old: str, new: str, was: Page, page: Page) fails { Failure } {
+    let shape = outline(page.body)
+    let had: Vec<str> = []
+    for x in check_page(old, old, was, shape, p.strict) { if x.level == "error" { had.push(x.rule.clone()) } }
+    let bad: Vec<Problem> = []
+    for x in check_page(new, new, page, shape, p.strict) { if x.level == "error" && (x.rule.starts_with("page.") || !had.contains(x.rule)) { bad.push(x.clone()) } }
+    if !bad.is_empty() { fail Failure { code: "invalid", message: "The page cannot be at $new", problems: bad } }
+    if p.strict && area_of(old) is .Project && slug_of(old) == project_of(old) { fail refuse("invalid", "$old is the page of its project and stays in its folder") }
+    if !page.owned && needs_owner(p.strict, old, page) != needs_owner(p.strict, new, page) {
+        fail refuse("owner", "Only the owner approves pages in personal/, and this one has no approval. Make it a draft first, or \"suggest\" it at $new")
+    }
+}
+
+/// The real path of the file that `path` opens here; empty when it opens none.
+fn real_path(root: str, path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || !(inspect(root, path) is .File) { return "" }
+    real_start(root, path)
+}
+
+/// The path with the names on the disk for the parts that are there.
+fn real_start(root: str, path: str) -> str needs { std.sys.Fs } {
+    let dir = ""
+    for part in path.split("/") {
+        let name = part.clone()
+        let have = (try std.sys.Fs.list(folder_at(root, dir))).ok() ?? []
+        if !have.any({ e => e.name == part }) { let other = same_file(root, dir, part); if !other.is_empty() { name = other } }
+        dir = if dir.is_empty() { name } else { "$dir/$name" }
+    }
+    dir
+}
+
+/// Asks the disk about the paths in a page that no file has letter for letter.
+fn Moving.learn(mut m: Moving, root: str, at: str, text: str, mut asked: Set<str>) needs { std.sys.Fs } {
+    let .Ok(page) = try read_any(text, false) else { return }
+    let shape = outline(page.body)
+    let paths: Vec<str> = []
+    for u in shape.links { if read_link(at, u) is .Local(path) { paths.push(path.clone()) } }
+    for v in header_targets(page) { paths.push(header_path(at, v)) }
+    for n in all_names(shape) { if !is_ascii(n) && m.was.find(at, n).is_empty() { for g in m.guesses(at, n) { paths.push(g.clone()) } } }
+    for path in paths {
+        if m.was.has(path) || !asked.insert(path.clone()) { continue }
+        let real = real_path(root, path)
+        if !real.is_empty() && real != path { m.spelled.insert(path.clone(), real) }
+    }
+}
+
+/// The `[[links]]` in the header of a page that lead elsewhere after the move. A header is data that other programs
+/// read, so the move leaves them as they are and names them.
+fn header_warnings(m: Moving, file: str, at: str, text: str) -> Vec<Problem> {
+    let .Some(s) = split_note(text) else { return [] }
+    let all: Vec<str> = []
+    push_wikilinks(text[s.yaml_from..s.yaml_to].clone(), mut all)
+    let out: Vec<str> = []
+    for l in all {
+        let n = wiki_name(l)
+        if n.is_empty() || !m.touches(at, n) || same_files(m.now.find(m.place(at), n), m.meant(at, n)) || out.contains(l) { continue }
+        out.push(l.clone())
+    }
+    if out.is_empty() { [] } else { [warning(file, "move.header", "The move does not change [[links]] in a header, and ${some_of(out)} led to another place before it. Correct the header by hand")] }
+}
+
+fn plan_move(p: Place, old: str, new: str, expect: str) -> Plan needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
+    let live = current(p.root, old)?
+    let .Some(text) = live else { fail refuse("not_found", "There is no page at $old${if inspect(p.root, new) is .File { ". There is one at $new" } else { "" }}") }
+    if digest(std.bytes.of_str(text)) != expect { fail conflict(old, live, expect) }
+    if std.text.lower(old) == std.text.lower(new) { fail refuse("path", "$new differs from $old at most in capital letters, and some computers take both for one. Move the page to another name first") }
+    same_spelling(p.root, new)?
+    if !(inspect(p.root, new) is .Missing) { fail refuse("conflict", "There is already a file at $new") }
+    let unknown = unreadable_pages(p.root)?
+    if !unknown.is_empty() { fail refuse("damaged", "Nothing was moved: the links of these pages cannot be read: ${std.text.join(unknown, ", ")}. Repair them first") }
+    let m = Moving.of(old, new, all_files(p.root))
+    let found = scan(p.root)?
+    let files: Vec<Swap> = []
+    let texts: Vec<str> = []
+    let warnings: Vec<Problem> = []
+    let asked: Set<str> = Set.new()
+    m.learn(p.root, old, text, mut asked)
+    let woken: Vec<str> = []
+    let sums: Map<str, (str, str)> = Map.new()
+    let names: Vec<str> = []
+    for f in found.pages { if f.path != old && !(area_of(f.path) is .Archive) && !(area_of(f.path) is .Inbox) { names.push(f.path.clone()) } }
+    for f in found.lists { if !f.starts_with("archive/") && is_handmade(p.root, f) { names.push(f.clone()) } }
+    for path in names {
+        let before = read_whole(p.root, path)?
+        m.learn(p.root, path, before, mut asked)
+        let after = relinked(m, path, path, before)?
+        for w in header_warnings(m, path, path, before) { warnings.push(w.clone()) }
+        if !m.woken(path, before).is_empty() { woken.push(path.clone()) }
+        if after == before { continue }
+        let sum = digest(std.bytes.of_str(before))
+        sums.insert(path.clone(), (sum.clone(), digest(std.bytes.of_str(after))))
+        files.push(Swap { path: path.clone(), before: sum, text: after })
+        texts.push(before)
+    }
+    let moved = relinked(m, old, old, text)?
+    sums.insert(old.clone(), (expect.clone(), digest(std.bytes.of_str(moved))))
+    for w in header_warnings(m, new, old, text) { warnings.push(w.clone()) }
+    if !m.woken(old, text).is_empty() { woken.push(new.clone()) }
+    for f in found.pages {
+        if !(area_of(f.path) is .Inbox) { continue }
+        let before = read_whole(p.root, f.path)?
+        let page = read_any(before, false) catch { e => fail refuse("damaged", e.message) }
+        let to = page.suggested_to.clone()
+        let at = if to.is_empty() { f.path.clone() } else { to.clone() }
+        m.learn(p.root, at, before, mut asked)
+        let after = relinked(m, f.path, at, before)?
+        for w in header_warnings(m, f.path, at, before) { warnings.push(w.clone()) }
+        if !m.woken(at, before).is_empty() { woken.push(f.path.clone()) }
+        if to == new { warnings.push(warning(f.path, "inbox.target", "This suggestion is for a new page at $new, and cannot be accepted now")) }
+        // A suggestion that was made from the text before the repair fits the text after it.
+        if sums.get_cloned(to) is .Some(sum) {
+            let base = if page.suggested_base == sum.0 { sum.1.clone() } else { page.suggested_base.clone() }
+            after = set_header(after, "suggested", suggested_note(m.place(to), base, page.suggested_at, page.suggested_by)) catch { e => fail refuse("invalid", "Nothing was moved, because of ${f.path}. ${e.message}") }
+        }
+        if after == before { continue }
+        files.push(Swap { path: f.path.clone(), before: digest(std.bytes.of_str(before)), text: after })
+        texts.push(before)
+    }
+    if !woken.is_empty() { warnings.push(warning(new, "move.woken", "Links that led to no file lead to this page now, in ${some_of(woken)}. Look whether they mean it")) }
+    let was = read_any(text, p.strict) catch { e => fail refuse("invalid", e.message) }
+    let page = read_any(moved, p.strict) catch { e => fail refuse("invalid", e.message) }
+    check_place(p, old, new, was, page)?
+    let history = History.new()
+    let all = Names.of(m.now.paths)
+    for x in check_targets(p.root, new, new, page, outline(page.body), p.strict, waiting_pages(p.root), mut history, mut all) { let w = x.clone(); w.level = "warning"; warnings.push(w) }
+    files.push(Swap { path: new.clone(), before: "", text: moved })
+    texts.push("")
+    files.push(Swap { path: old.clone(), before: expect.clone(), text: "", gone: true })
+    texts.push(text.clone())
+    for f in files {
+        let secrets = check_secrets(f.path, f.text)
+        if !find_secrets(f.path).is_empty() || !secrets.is_empty() { fail Failure { code: "secret", message: "Nothing was moved: ${f.path} looks like it holds a secret, and Git would keep it for good", problems: secrets } }
+    }
+    Plan { files, old: texts, page, warnings }
+}
+
+/// Moves the page with the digest `expect`, and repairs every link to it and in it. All files change, or none.
+pub fn relocate(p: Place, from: str, to: str, expect: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
+    for x in [(from.clone(), place_fault(p.root, p.strict, from)), (to.clone(), path_fault(to))] {
+        if !x.1.is_empty() { fail Failure { code: "invalid", message: "This is no place for a page", problems: [broken(x.0, "page.path", "${x.1}: ${x.0}")] } }
+    }
+    // The caller can have typed an accent in its other form. Links and Git know the name on the disk.
+    same_spelling(p.root, from)?
+    same_spelling(p.root, to)?
+    let old = real_start(p.root, from)
+    let new = real_start(p.root, to)
+    if area_of(old) is .Inbox || area_of(old) is .Archive { fail refuse("usage", "Only live pages move, and $old is in ${if area_of(old) is .Inbox { "inbox/. Use \"accept\" or \"reject\"" } else { "archive/" }}") }
+    // As with a write: the texts that go away are committed first, but only when the move can work.
+    let going: Vec<str> = []
+    for f in plan_move(p, old, new, expect)?.files { if f.path != new { going.push(f.path.clone()) } }
+    let kept = keep(p.root, going, true)
+    kept.allow()?
+    let after = After.new()
+    let (t, out) = store_move(p, old, new, expect, kept, mut after)?
+    finish(p, t, mut after)
+    for x in after.warnings { out.warnings.push(x.clone()) }
+    out.generated = after.generated.clone()
+    out
+}
+
+fn store_move(p: Place, old: str, new: str, expect: str, kept: Kept, mut after: After) -> (Ticket, Written)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
+    let lock = hold(p.root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let x = plan_move(p, old, new, expect)?
+    let out = Written { path: new.clone(), from: old.clone(), digest: digest(std.bytes.of_str(x.files[x.files.len() - 2].text)), changed: true, trust: x.page.trust.clone(), status: x.page.status.clone(), warnings: x.warnings.clone(), generated: [] }
+    let paths: Vec<str> = []
+    for i in 0..x.files.len() {
+        let f = x.files[i]
+        paths.push(f.path.clone())
+        if f.path != old && f.path != new { out.pages.push(f.path.clone()) }
+        if !f.before.is_empty() { for w in rescue(p.root, f.path, x.old[i], kept.fault(f.path, f.before))? { out.warnings.push(w.clone()) } }
+    }
+    let t = begin(p.root, "move $old to $new", p.by, paths)
+    let _ = own_folder(p.root, ".wiki")?
+    std.sys.Fs.write_durable("${p.root}/$NOTE", std.bytes.of_str(std.json.encode(MoveNote { ticket: t.name.clone(), what: t.change.what.clone(), by: p.by.clone(), files: x.files.clone() })), .Stable)?
+    // The folder of the note can be new too.
+    keep_names(p.root, [])?
+    let n: u64 = 0
+    let bad = try {
+        for f in x.files {
+            // An editor takes no lock.
+            if text_sum(p.root, f.path) != f.before { fail refuse("conflict", "Nothing was moved: ${f.path} changed at this moment. Repeat the call") }
+            put_swap(p.root, f)?
+            n += 1
+        }
+        keep_names(p.root, x.files)?
+        refuse("", "")
+    } catch {
+        Failure { code, message, .. } => refuse(code, message)
+        std.sys.IoError { path, kind } => refuse(if kind is .Denied { "busy" } else { "io" }, "Nothing was moved, because a file could not be changed ($kind: $path)")
+    }
+    if !bad.code.is_empty() {
+        undo_move(p.root, x, n) catch { _ => fail refuse(bad.code, "The move stopped in the middle (${bad.message}). The next command ends it") }
+        ready(p.root, t)
+        fail bad
+    }
+    std.sys.Fs.remove("${p.root}/$NOTE")?
+    settle(p, t, mut after)
+    (t, out)
+}
+
+/// Gives the first `n` files, and the one that failed, their old texts again.
+fn undo_move(root: str, x: Plan, n: u64) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    for i in 0..std.num.min(n + 1, x.files.len()) {
+        let f = x.files[i]
+        // What somebody wrote there in this moment is not ours to replace.
+        if text_sum(root, f.path) != f.sum() { continue }
+        if f.before.is_empty() { std.sys.Fs.remove("$root/${f.path}")? } else { save(root, f.path, x.old[i])? }
+    }
+    keep_names(root, x.files)?
+    std.sys.Fs.remove("$root/$NOTE")?
+}

@@ -22,17 +22,37 @@ fn push_wikilinks(text: str, mut out: Vec<str>) {
     }
 }
 
-/// True when the raw text has a `[[` without a backslash before it.
-fn has_open_brackets(raw: str) -> bool {
-    let at: u64 = 0
-    while (try raw.find_from("[[", at)).ok() is .Some(from) {
-        let slashes: u64 = 0
-        while slashes < from && raw.byte(from - 1 - slashes) == '\\' { slashes += 1 }
-        if slashes % 2 == 0 { return true }
-        at = from + 1
-    }
-    false
+/// The names in the `[[links]]`, each once.
+pub fn names_in(shape: Outline) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in shape.wikilinks { let name = wiki_name(l); if !name.is_empty() && !out.contains(name) { out.push(name) } }
+    out
 }
+
+/// True when a `[[` at the end of the text waits for its `]]`. Obsidian then takes everything up to there as the link.
+fn is_open(text: str) -> bool {
+    let .Some(at) = (try text.rfind("[[")).ok() else { return false }
+    !text[at..].contains("]]") && !text[at..].contains("\n")
+}
+
+/// A sign that no text has. It stands beside each `[` that a backslash made plain, so that no two of them look like
+/// the start of a `[[link]]` once the backslash is gone.
+const APART: str = "\u{E000}"
+
+fn mark_plain_brackets(raw: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw.byte(i) != '\\' { i += 1; continue }
+        if raw.byte(i + 1) == '[' { out.push("${raw[from..i]}$APART\\[$APART"); from = i + 2 }
+        i += 2
+    }
+    out.push(raw[from..])
+    out
+}
+
+fn unmarked(b: [u8]) -> str { std.text.from_utf8_lossy(b).replace(APART, "") }
 
 /// The start of the line at `at` when only blanks stand before it, else `NESTED`.
 fn line_start(body: [u8], at: u64) -> u64 {
@@ -59,6 +79,10 @@ pub fn outline(body: str) -> Outline {
                 .Para { text, .. } => { raw = text.slice(batch.text) }
                 _ => continue,
             }
+            // Most texts have none, and are read as they are.
+            let plain = std.text.from_utf8_lossy(raw)
+            let marked = if plain.contains("[[") || plain.contains("[\\[") { std.bytes.of_str(mark_plain_brackets(plain)) } else { [] }
+            if marked.len() > raw.len { raw = marked }
             let text = ""
             let outside = ""
             let depth: u64 = 0
@@ -70,7 +94,14 @@ pub fn outline(body: str) -> Outline {
                         if images == 0 { text.push(s) }
                         if depth == 0 { outside.push(s) }
                     }
-                    .Code { text: t } => { text.push(std.text.from_utf8_lossy(t)); outside.push("\n") }
+                    .Code { text: t } => {
+                        let s = std.text.from_utf8_lossy(t)
+                        text.push(s)
+                        // Code can stand in the heading or the shown text of a `[[link]]`. Code that holds a whole one stays code.
+                        let whole: Vec<str> = []
+                        push_wikilinks(s, mut whole)
+                        outside.push(if depth == 0 && whole.is_empty() && is_open(outside) { "`${unmarked(t)}`" } else { "\n" })
+                    }
                     .Html { .. } => { outside.push("\n") }
                     .Autolink { text: t, kind, .. } => {
                         let s = std.text.from_utf8_lossy(t)
@@ -81,13 +112,13 @@ pub fn outline(body: str) -> Outline {
                     .Link { dest, .. } => {
                         if depth == 0 { outside.push("\n") }
                         depth += 1
-                        out.links.push(std.text.from_utf8_lossy(dest))
+                        out.links.push(unmarked(dest))
                     }
                     .Image { dest, .. } => {
                         if depth == 0 { outside.push("\n") }
                         depth += 1
                         images += 1
-                        out.links.push(std.text.from_utf8_lossy(dest))
+                        out.links.push(unmarked(dest))
                     }
                     .EndLink => { depth -= 1 }
                     .EndImage => { depth -= 1; images -= 1 }
@@ -95,8 +126,8 @@ pub fn outline(body: str) -> Outline {
                     _ => {}
                 }
             }
-            if outside.contains("[[") && has_open_brackets(std.text.from_utf8_lossy(raw)) { push_wikilinks(outside, mut out.wikilinks) }
-            if level > 0 && quotes == 0 { out.headings.push(Heading { level, text: text.trim(), at: line_start(body, batch.sources[i].start) }) }
+            if outside.contains("[[") { push_wikilinks(outside, mut out.wikilinks) }
+            if level > 0 && quotes == 0 { out.headings.push(Heading { level, text: text.replace(APART, "").trim(), at: line_start(body, batch.sources[i].start) }) }
         }
     }
     out

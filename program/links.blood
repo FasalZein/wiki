@@ -100,3 +100,169 @@ pub fn local_links(file: str, page: Page, shape: Outline) -> Vec<str> {
     for p in out { if each.is_empty() || each[each.len() - 1] != p { each.push(p.clone()) } }
     each
 }
+
+/// The relative path from the page at `file` to `path`.
+fn way_to(file: str, path: str) -> str {
+    let from = file.split("/")
+    from.truncate(from.len() - 1)
+    let to = path.split("/")
+    let same: u64 = 0
+    while same < from.len() && same + 1 < to.len() && from[same] == to[same] { same += 1 }
+    let parts: Vec<str> = []
+    for _ in same..from.len() { parts.push("..") }
+    for i in same..to.len() { parts.push(to[i].clone()) }
+    let out = std.text.join(parts, "/")
+    // A colon in the first part would make it a web address, and an empty path is the page itself.
+    if out.is_empty() || parts[0].contains(":") { "./$out" } else { out }
+}
+
+/// The name in a `[[link]]`, without the heading and the shown text.
+pub fn wiki_name(link: str) -> str {
+    let name = link[2..link.len() - 2].clone()
+    for stop in ["|", "#"] { if (try name.find(stop)).ok() is .Some(at) { name = name[0..at].clone() } }
+    name.trim()
+}
+
+/// The files that `[[links]]` can name, by the last part of their paths in small letters.
+/// `by_path` finds whole paths in small letters.
+pub struct Files { paths: Vec<str>, by_name: Map<str, Vec<u64>>, by_path: Map<str, Vec<u64>> }
+
+/// How many files a name fits, and the first few of them.
+pub struct Fits { count: u64, names: str }
+
+pub fn Files.of(paths: Vec<str>) -> Files {
+    let out = Files { paths: paths.clone(), by_name: Map.new(), by_path: Map.new() }
+    for i in 0..paths.len() {
+        let low = std.text.lower(paths[i])
+        let from = low.len()
+        while from > 0 && low.byte(from - 1) != '/' { from -= 1 }
+        out.by_name.push_entry(low[from..].clone(), i)
+        out.by_path.push_entry(low, i)
+    }
+    out
+}
+
+fn last_part(path: str) -> str {
+    let parts = std.text.lower(path).split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Whether the last part of a name in a `[[link]]`, with or without `.md`, is `leaf`, which is in small letters. Most
+/// names are told apart by their first letters, without a copy of either.
+pub fn same_leaf(name: str, leaf: str) -> bool {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '/' { from = i + 1 } }
+    let n = name.len() - from
+    for i in 0..n {
+        let c = name.byte(from + i)
+        if c >= 128 || (i < leaf.len() && leaf.byte(i) >= 128) { let low = last_part(name); return low == leaf || "$low.md" == leaf }
+        if i >= leaf.len() || std.text.ascii_lower(c) != leaf.byte(i) { return false }
+    }
+    n == leaf.len() || (n + 3 == leaf.len() && leaf.ends_with(".md"))
+}
+
+pub fn Files.has(f: Files, path: str) -> bool {
+    for i in f.by_path.get_cloned(std.text.lower(path)) ?? [] { if f.paths[i] == path { return true } }
+    false
+}
+
+/// The files for a report on many pages, listed when the first `[[link]]` asks. `seen` keeps the answers for names that
+/// mean the same in every folder.
+pub struct Names { files: Files, listed: bool, seen: Map<str, Fits> }
+
+pub fn Names.new() -> Names { Names { files: Files.of([]), listed: false, seen: Map.new() } }
+pub fn Names.of(paths: Vec<str>) -> Names { Names { files: Files.of(paths), listed: true, seen: Map.new() } }
+
+/// What `find` gives, for a message. Many pages can hold the same name, and it can fit a file in every folder.
+fn Names.known(mut f: Names, root: str, file: str, name: str) -> Fits needs { std.sys.Fs } {
+    if !f.listed { f.files = Files.of(all_files(root)); f.listed = true }
+    let everywhere = !name.contains("/")
+    if everywhere { if f.seen.get_view(name) is .Some(have) { return Fits { count: have.count, names: have.names.clone() } } }
+    let all = f.files.find(file, name)
+    let names = some_of(all)
+    if everywhere { f.seen.insert(name.clone(), Fits { count: all.len(), names: names.clone() }) }
+    Fits { count: all.len(), names }
+}
+
+/// The files that the name in a `[[link]]` of the page at `file` fits. Capital letters do not count, and `.md` can
+/// be left out. A path counts from the top folder first, as Obsidian says, then from the folder of the page. Else
+/// every file with this end of its path fits, and more than one is a doubt that Obsidian's documentation does not
+/// settle. Old pages and suggestions count only when nothing else fits.
+pub fn Files.find(f: Files, file: str, name: str) -> Vec<str> {
+    if name.is_empty() { return [] }
+    let forms: Vec<str> = if std.text.lower(name).ends_with(".md") { [name.clone()] } else { ["$name.md", name.clone()] }
+    for form in forms {
+        if !f.by_name.contains(last_part(form)) { continue }
+        let tries: Vec<str> = []
+        let dots = form.starts_with("./") || form.starts_with("../")
+        if !dots { tries.push(if form.starts_with("/") { form[1..].clone() } else { form.clone() }) }
+        if form.contains("/") && !form.starts_with("/") { if resolve_target(file, form) is .Some(at) { tries.push(at.clone()) } }
+        for want in tries {
+            let same: Vec<str> = []
+            for i in f.by_path.get_cloned(std.text.lower(want)) ?? [] { if f.paths[i] == want { return [want.clone()] }; same.push(f.paths[i].clone()) }
+            if !same.is_empty() { return same }
+        }
+        if dots || form.starts_with("/") { continue }
+        let live: Vec<str> = []
+        let old: Vec<str> = []
+        let end = "/${std.text.lower(form)}"
+        for i in f.by_name.get_cloned(last_part(form)) ?? [] {
+            if form.contains("/") && !std.text.lower(f.paths[i]).ends_with(end) { continue }
+            // A bare name that is a file in the top folder was found above.
+            if !f.paths[i].contains("/") { continue }
+            let area = area_of(f.paths[i])
+            if area is .Archive || area is .Inbox { old.push(f.paths[i].clone()) } else { live.push(f.paths[i].clone()) }
+        }
+        if !live.is_empty() { return live }
+        if !old.is_empty() { return old }
+    }
+    []
+}
+
+/// Every vault path that an indexed page points to, also with `[[links]]`; sorted, each once. With a name that fits
+/// several files all of them count.
+pub fn pointed(files: Files, d: Doc) -> Vec<str> {
+    if d.names.is_empty() { return d.links.clone() }
+    let out = d.links.clone()
+    for n in d.names { for p in files.find(if d.target.is_empty() { d.path } else { d.target }, n) { if !out.contains(p) { out.push(p.clone()) } } }
+    out.sort()
+    out
+}
+
+/// Whether an indexed page points to `path`, like `pointed`, without a list of everything that its names fit.
+pub fn points_to(files: Files, d: Doc, path: str) -> bool {
+    if d.links.contains(path) { return true }
+    let leaf = last_part(path)
+    let at = if d.target.is_empty() { d.path.clone() } else { d.target.clone() }
+    d.names.any({ n => same_leaf(n, leaf) && files.fits(at, n, path) })
+}
+
+/// Whether `path`, a page, is among the files that `find` gives.
+fn Files.fits(f: Files, file: str, name: str, path: str) -> bool {
+    let area = area_of(path)
+    // A bare name fits each live page with it, unless one lies in the top folder.
+    if name.contains("/") || area is .Archive || area is .Inbox || !path.contains("/") { return f.find(file, name).contains(path) }
+    let form = std.text.lower(if std.text.lower(name).ends_with(".md") { name } else { "$name.md" })
+    !f.by_path.contains(form) && last_part(path) == form
+}
+
+/// The files for the `[[links]]` of the indexed pages; none when no page has one, so that nobody waits for the walk.
+pub fn linked_files(root: str, x: Index) -> Files needs { std.sys.Fs } {
+    Files.of(if x.docs.any({ d => !d.names.is_empty() }) { all_files(root) } else { [] })
+}
+
+/// Every file of the vault, also pictures and what lies in `assets`; without what is hidden.
+pub fn all_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk_files(root, "", mut out)
+    out.sort()
+    out
+}
+
+fn walk_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list(folder_at(root, dir))).ok() ?? [] {
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+        if e.kind is .Dir { walk_files(root, path, mut out) } else if e.kind is .File { out.push(path) }
+    }
+}

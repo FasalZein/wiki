@@ -1,0 +1,315 @@
+namespace wiki
+
+// The commands, once. The program reads its options from this table and makes every help text from it, so the
+// two cannot differ.
+
+/// One option. `value` names what follows it, and is empty for a switch.
+@derive(std.Json)
+pub struct Flag { name: str, value: str = "", repeat: bool = false, required: bool = false, meaning: str }
+
+/// One command. `argument` names the word that follows it, and is empty when it takes none.
+@derive(std.Json)
+pub struct Command { name: str, group: str, argument: str = "", argument_required: bool = false, @std.Json(omit_empty: true) second_argument: str = "", meaning: str, example: str, options: Vec<Flag> = [] }
+
+@derive(std.Json)
+struct HelpOut { ok: bool, version: str, commands: Vec<Command>, options: Vec<Flag> }
+
+/// The options that every command takes.
+fn shared_flags() -> Vec<Flag> {
+    [
+        Flag { name: "--vault", value: "DIR", meaning: "which wiki; without it the one in WIKI_VAULT, and then the default wiki that init wrote down" },
+        Flag { name: "--index", value: "FILE", meaning: "where the search index is; it must be outside the wiki" },
+        Flag { name: "--json", meaning: "answer with JSON, as a program gets it anyway" },
+        Flag { name: "--plain", meaning: "answer with plain text, as a terminal gets it anyway" },
+        Flag { name: "--help", meaning: "print the help for a command" },
+        Flag { name: "--version", meaning: "print the version" },
+    ]
+}
+
+fn by_flag() -> Flag { Flag { name: "--by", value: "NAME", meaning: "who makes the change, such as agent/NAME" } }
+fn tags_flag() -> Flag { Flag { name: "--tags", value: "A,B", meaning: "words for the search, with commas between them" } }
+fn asked_flag() -> Flag { Flag { name: "--asked-as", value: "TEXT", repeat: true, meaning: "how a person would ask for the page who does not know its words" } }
+fn applies_flag() -> Flag { Flag { name: "--applies-to", value: "REPO:GLOB", repeat: true, meaning: "files that the page is about, such as shop:src/**" } }
+
+/// The options of the two commands that store a text for a path.
+fn text_flags() -> Vec<Flag> {
+    [
+        Flag { name: "--file", value: "FILE", meaning: "the text, or - for standard input; for a page that exists the header may be left out, and without --file only the header changes" },
+        Flag { name: "--expect", value: "DIGEST", meaning: "the digest of the page that you read, from \"show\"; needed when the page exists" },
+        Flag { name: "--by", value: "NAME", meaning: "who wrote the text, such as agent/NAME; the program then removes \"verified\", and sets \"generated\" when the text below the header is new" },
+        Flag { name: "--title", value: "TEXT", meaning: "the new title; the file name and the headings stay" },
+        Flag { name: "--about", value: "TEXT", meaning: "the new description" },
+        Flag { name: "--status", value: "STATUS", meaning: "draft, stable or deprecated" },
+        Flag { name: "--superseded-by", value: "PATH", meaning: "the page of the wiki that replaces this one; it also sets the status to deprecated" },
+        tags_flag(), asked_flag(), applies_flag(),
+    ]
+}
+
+pub fn commands() -> Vec<Command> {
+    [
+        Command { name: "init", group: "Start", argument: "DIR", meaning: "make a folder a wiki; files that are there stay as they are",
+            example: "wiki init notes", options: [
+            Flag { name: "--rules", value: "strict|simple", meaning: "how much the program asks of a page; without it a folder with Markdown pages gets simple, and an empty one strict" },
+            Flag { name: "--default", meaning: "make this the default wiki, also when there is another; a wiki that exists stays as it is" },
+            by_flag(),
+        ] },
+        Command { name: "new", group: "Start", argument: "TITLE", argument_required: true, meaning: "make a page; the program writes the header",
+            example: "wiki new \"Port taken\" --about \"Find the program on a port\" --text \"Run lsof.\" --tags network,mac --source https://example.com --by agent/worker", options: [
+            Flag { name: "--about", value: "TEXT", meaning: "what the page tells, in one sentence; the strict rules need it" },
+            Flag { name: "--text", value: "TEXT", meaning: "the text of the page" },
+            Flag { name: "--file", value: "FILE", meaning: "a file with the text, without a header, or - for standard input" },
+            Flag { name: "--source", value: "WHERE", repeat: true, meaning: "where the facts come from: a web address, a page of the wiki, or person:NAME" },
+            Flag { name: "--project", value: "NAME", meaning: "put the page into this project" },
+            Flag { name: "--personal", meaning: "put the page into personal/" },
+            Flag { name: "--type", value: "TYPE", meaning: "Topic, Runbook, Decision, Lesson, Source or Project; without it Topic" },
+            Flag { name: "--name", value: "FILE-NAME", meaning: "the file name, when the title gives none or you want another" },
+            tags_flag(), asked_flag(), applies_flag(),
+            Flag { name: "--suggest", meaning: "put the page into the inbox for somebody else to check, and not live" },
+            by_flag(),
+        ] },
+        Command { name: "find", group: "Read", argument: "WORDS", argument_required: true, meaning: "search the pages",
+            example: "wiki find \"port taken\" --type runbook", options: [
+            Flag { name: "--project", value: "NAME", meaning: "only this project" },
+            Flag { name: "--personal", meaning: "only personal pages" },
+            Flag { name: "--type", value: "TYPE", meaning: "only pages of this type" },
+            Flag { name: "--status", value: "STATUS", meaning: "only pages with this status" },
+            Flag { name: "--limit", value: "N", meaning: "how many results; 20 without it" },
+            Flag { name: "--deprecated", meaning: "also search replaced pages" },
+            Flag { name: "--inbox", meaning: "also search suggestions" },
+            Flag { name: "--archive", meaning: "also search the archive" },
+            Flag { name: "--github", meaning: "also search the issues and pull requests of the project on GitHub; needs --project" },
+            Flag { name: "--sessions", meaning: "also search old sessions of the Pi agent" },
+            Flag { name: "--since", value: "DATE|DAYSd", meaning: "how far back --sessions looks; 30d without it" },
+            Flag { name: "--timeout", value: "SECONDS", meaning: "how long GitHub and the old sessions may take; 60 without it" },
+        ] },
+        Command { name: "show", group: "Read", argument: "PATH", argument_required: true, meaning: "print a page with its digest, trust, age, links and backlinks",
+            example: "wiki show topics/port-taken.md", options: [Flag { name: "--section", value: "HEADING", meaning: "only the part under this heading" }] },
+        Command { name: "inbox", group: "Read", meaning: "list the suggestions that wait", example: "wiki inbox" },
+        Command { name: "match", group: "Read", argument: "FILE", argument_required: true, meaning: "name the pages whose applies_to covers a file, or repository:path; one line each",
+            example: "wiki match shop:src/build.ts" },
+        Command { name: "patterns", group: "Read", meaning: "list path, title and applies_to of every live page, as JSON", example: "wiki patterns" },
+        Command { name: "write", group: "Change", argument: "PATH", argument_required: true, meaning: "store a page, or change its text or its header",
+            example: "wiki write topics/port-taken.md --file text.md --expect sha256:... --by agent/worker", options: text_flags() },
+        Command { name: "suggest", group: "Change", argument: "PATH", argument_required: true, meaning: "put a page, or a change of one, into the inbox for somebody else to check",
+            example: "wiki suggest topics/port-taken.md --file text.md --expect sha256:... --by agent/worker", options: text_flags() },
+        Command { name: "move", group: "Change", argument: "OLD", argument_required: true, second_argument: "NEW", meaning: "move or rename a page, and repair every link to it and in it; all files change, or none",
+            example: "wiki move topics/port-taken.md topics/free-a-port.md --expect sha256:... --by agent/worker", options: [
+            Flag { name: "--expect", value: "DIGEST", required: true, meaning: "the digest of the page that you read, from \"show\"" },
+            by_flag(),
+        ] },
+        Command { name: "accept", group: "Change", argument: "INBOX-PATH", argument_required: true, meaning: "make the suggestion with this digest live; with the strict rules decisions and personal pages need the owner",
+            example: "wiki accept inbox/2026-12-25-use-trains.md --expect sha256:... --owner-said \"yes, take the train\" --by agent/worker", options: [
+            Flag { name: "--expect", value: "DIGEST", required: true, meaning: "the digest of the suggestion that you read; \"show\" and \"inbox\" give it" },
+            Flag { name: "--by", value: "NAME", meaning: "who checked it, or with --owner-said the agent that passes the yes on" },
+            Flag { name: "--owner-said", value: "TEXT", meaning: "the owner saw this text and said yes in these words; needs --by agent/NAME" },
+            Flag { name: "--owner", meaning: "the owner runs this command and approves" },
+            Flag { name: "--ran", value: "TEXT", meaning: "the steps of a runbook that were run; without it a runbook stays a draft" },
+        ] },
+        Command { name: "reject", group: "Change", argument: "INBOX-PATH", argument_required: true, meaning: "move the suggestion with this digest to the archive",
+            example: "wiki reject inbox/2026-12-25-use-trains.md --expect sha256:... --reason \"Already on another page\"", options: [
+            Flag { name: "--expect", value: "DIGEST", required: true, meaning: "the digest of the suggestion that you read; \"show\" and \"inbox\" give it" },
+            Flag { name: "--reason", value: "TEXT", required: true, meaning: "why" },
+            by_flag(),
+        ] },
+        Command { name: "check", group: "Care", meaning: "check every page", example: "wiki check --repo shop=../shop",
+            options: [Flag { name: "--repo", value: "NAME=CHECKOUT", repeat: true, meaning: "also look whether files in applies_to changed in this checkout" }] },
+        Command { name: "clean", group: "Care", meaning: "list replaced pages and old suggestions for the archive", example: "wiki clean",
+            options: [Flag { name: "--apply", meaning: "move them" }, by_flag()] },
+        Command { name: "index", group: "Care", meaning: "write the lists again, for example after a git pull", example: "wiki index", options: [by_flag()] },
+        Command { name: "sync", group: "Care", meaning: "bring the search index up to date; other commands do this themselves", example: "wiki sync",
+            options: [Flag { name: "--full", meaning: "read every page" }] },
+        Command { name: "skill", group: "Care", argument: "NAME", meaning: "print the skill that tells an agent how to use the wiki, or one of its other files, or install it",
+            example: "wiki skill --install", options: [
+            Flag { name: "--list", meaning: "name the files of the skill" },
+            Flag { name: "--install", meaning: "write the skill to ~/.agents/skills/wiki and ~/.claude/skills/wiki; what a person made or changed there stays" },
+            Flag { name: "--to", value: "DIR", meaning: "with --install: write it only into this skills folder, as DIR/wiki" },
+            Flag { name: "--replace", meaning: "with --install: also where a person made or changed something; that moves out of the skills folder" },
+        ] },
+        Command { name: "version", group: "Care", meaning: "print the version", example: "wiki version" },
+        Command { name: "help", group: "Care", argument: "COMMAND", meaning: "explain one command, or list all; with --json as data", example: "wiki help accept" },
+    ]
+}
+
+/// Other likely words, with the command that does the job.
+const OTHER_NAMES: [(str, str); 32] = [
+    ("rename", "move"), ("mv", "move"),
+    ("start", "init"), ("setup", "init"), ("create", "new"), ("add", "suggest"), ("note", "suggest"), ("update", "write"), ("edit", "write"),
+    ("capture", "suggest"), ("remember", "suggest"), ("pending", "inbox"), ("suggestions", "inbox"), ("search", "find"), ("query", "find"), ("grep", "find"), ("ask", "find"),
+    ("recall", "find"), ("lookup", "find"), ("seek", "find"), ("locate", "find"),
+    ("get", "show"), ("read", "show"), ("open", "show"), ("cat", "show"), ("lint", "check"), ("doctor", "check"), ("validate", "check"),
+    ("verify", "check"), ("approve", "accept"), ("archive", "clean"), ("type", "help"),
+]
+
+/// The command that an unknown word most likely means. A word that looks like searching always gives
+/// `find`: a search does no harm, and it is what most callers with a wrong word wanted.
+pub fn nearest_command(word: str) -> str {
+    let low = std.text.ascii_lower_str(word)
+    for pair in OTHER_NAMES { if pair.0 == low { return pair.1.clone() } }
+    for part in ["search", "find", "query", "recall", "lookup", "grep"] { if low.contains(part) { return "find" } }
+    let best = "help"
+    let least: u64 = 4
+    for c in commands() {
+        let d = std.text.damerau_levenshtein(low, c.name, 3) ?? 4
+        if d < least && d < std.num.max(c.name.len(), low.len()) { least = d; best = c.name.clone() }
+    }
+    // A slip in another name counts only when it is small, because those names are many and short.
+    for pair in OTHER_NAMES {
+        let d = std.text.damerau_levenshtein(low, pair.0, 3) ?? 4
+        if d > (pair.0.len() + 1) / 3 { continue }
+        if d < least || (d == least && pair.1 == "find") { least = d; best = pair.1.clone() }
+    }
+    best
+}
+
+/// Other likely options, with the one that does the job.
+const OTHER_FLAGS: [(str, str); 9] = [("--body", "--text"), ("--content", "--text"), ("--description", "--about"), ("--summary", "--about"), ("--digest", "--expect"),
+    ("--message", "--reason"), ("--because", "--reason"), ("--quote", "--owner-said"), ("--author", "--by")]
+
+/// The option among `flags` that an unknown one most likely means; empty when none is near.
+pub fn nearest_flag(word: str, flags: Vec<Flag>) -> str {
+    let low = std.text.ascii_lower_str(word)
+    for pair in OTHER_FLAGS { if pair.0 == low { for f in flags { if f.name == pair.1 { return f.name.clone() } } } }
+    let best = ""
+    let least: u64 = 4
+    if flags.any({ f => f.name == low }) { return low }
+    for f in flags {
+        if low.len() > 4 && f.name.starts_with(low) { return f.name.clone() }
+        let d = std.text.damerau_levenshtein(low, f.name, 3) ?? 4
+        if d < least && d * 2 < f.name.len() - 1 { least = d; best = f.name.clone() }
+    }
+    best
+}
+
+fn command_named(name: str) -> Option<Command> {
+    for c in commands() { if c.name == name { return .Some(c.clone()) } }
+    .None
+}
+
+fn known_command(name: str) -> Command fails { Failure } {
+    let .Some(c) = command_named(name) else { fail refuse("usage", "Unknown command \"$name\". Use \"${nearest_command(name)}\"") }
+    c
+}
+
+fn flag_names(flags: Vec<Flag>) -> str {
+    let out: Vec<str> = []
+    for f in flags { out.push(f.name.clone()) }
+    std.text.join(out, ", ")
+}
+
+/// The refusal of an option that the command, or no command, has. `words` are the words of the call.
+fn wrong_flag(given: str, words: Vec<str>) -> Failure {
+    // "--file=x" is a habit from other programs.
+    let name = given.split("=")[0].clone()
+    let flags = shared_flags()
+    let whose = ""
+    for w in words { if whose.is_empty() { if command_named(w) is .Some(c) { whose = c.name.clone(); flags = c.options.clone(); for f in shared_flags() { flags.push(f.clone()) } } } }
+    if whose.is_empty() { for c in commands() { for f in c.options { flags.push(f.clone()) } } }
+    if name != given { for f in flags { if f.name == name { return refuse("usage", if f.value.is_empty() { "$name takes no value" } else { "Write $name ${f.value} with a blank between them, and not \"=\"" }) } } }
+    let start = if whose.is_empty() { "Unknown option $name." } else { "$whose does not take $name." }
+    let near = nearest_flag(name, flags)
+    if !near.is_empty() { return refuse("usage", "$start Use \"$near\"") }
+    if whose.is_empty() { return refuse("usage", "$start Run \"wiki help\"") }
+    let own = match command_named(whose) { .Some(c) => flag_names(c.options), .None => "" }
+    refuse("usage", if own.is_empty() { "$start It has no options of its own" } else { "$start It takes $own" })
+}
+
+pub struct Args { words: Vec<str>, values: Map<str, Vec<str>> }
+
+fn Args.has(a: Args, name: str) -> bool { a.values.contains(name) }
+fn Args.all(a: Args, name: str) -> Vec<str> { a.values.get_cloned(name) ?? [] }
+fn Args.get(a: Args, name: str) -> str {
+    let all = a.all(name)
+    if all.is_empty() { "" } else { all[all.len() - 1].clone() }
+}
+
+/// Splits the call into words and options. Whether a value follows an option does not depend on the command.
+fn parse_args(argv: Vec<str>) -> Args fails { Failure } {
+    let a = Args { words: [], values: Map.new() }
+    let takes: Map<str, bool> = Map.new()
+    for f in shared_flags() { takes.insert(f.name.clone(), !f.value.is_empty()) }
+    for c in commands() { for f in c.options { takes.insert(f.name.clone(), !f.value.is_empty()) } }
+    let i: u64 = 0
+    let literal = false
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if literal || !arg.starts_with("--") { a.words.push(arg); continue }
+        if arg == "--" { literal = true; continue }
+        let .Some(value) = takes.get_cloned(arg) else { fail wrong_flag(arg, if a.words.is_empty() { argv.clone() } else { a.words.clone() }) }
+        if !value { a.values.push_entry(arg, ""); continue }
+        if i == argv.len() { fail refuse("usage", "$arg needs a value") }
+        // With an empty variable the next option would become the value, such as the words of the owner.
+        if takes.contains(argv[i]) { fail refuse("usage", "$arg needs a value, and ${argv[i]} is an option. Put quotes around a variable that can be empty") }
+        a.values.push_entry(arg, argv[i].clone())
+        i += 1
+    }
+    a
+}
+
+/// Holds a call against the table: its options, how often they come, and the words.
+fn fits(c: Command, a: Args) fails { Failure } {
+    let shared = shared_flags()
+    for o in a.values.keys_view() {
+        if shared.any({ f => f.name == o && !f.value.is_empty() }) && a.all(o).len() > 1 { fail refuse("usage", "${c.name} takes $o only once") }
+        if shared.any({ f => f.name == o }) { continue }
+        let at = c.options.find_index({ f => f.name == o }) ?? c.options.len()
+        if at == c.options.len() { fail wrong_flag(o, [c.name.clone()]) }
+        // The first value would be lost without a word.
+        if !c.options[at].value.is_empty() && !c.options[at].repeat && a.all(o).len() > 1 { fail refuse("usage", "${c.name} takes $o only once") }
+    }
+    let most: u64 = if c.argument.is_empty() { 1 } else if c.second_argument.is_empty() { 2 } else { 3 }
+    if a.words.len() > most || (c.argument_required && a.words.len() < most) {
+        fail refuse("usage", if most == 3 { "${c.name} takes ${c.argument} and ${c.second_argument}; put words with spaces in quotes" } else if most == 1 { "${c.name} takes no argument" } else { "${c.name} takes one argument; put words with spaces in quotes" })
+    }
+    for f in c.options { if f.required && a.get(f.name).trim().is_empty() { fail refuse("usage", "${c.name} needs ${f.name} ${f.value}: ${f.meaning}") } }
+}
+
+/// The parts of a call, in lines of at most 100 bytes.
+fn usage_of(c: Command) -> str {
+    let parts: Vec<str> = []
+    if !c.argument.is_empty() { parts.push(if c.argument_required { c.argument.clone() } else { "[${c.argument}]" }) }
+    if !c.second_argument.is_empty() { parts.push(c.second_argument.clone()) }
+    for required in [true, false] {
+        for f in c.options {
+            if f.required != required { continue }
+            let one = if f.value.is_empty() { f.name.clone() } else { "${f.name} ${f.value}" }
+            parts.push("${if required { one } else { "[$one]" }}${if f.repeat { "..." } else { "" }}")
+        }
+    }
+    let out = ""
+    let line = "wiki ${c.name}"
+    for p in parts {
+        if line.len() + p.len() > 96 { out.push("$line\n"); line = "     " }
+        line.push(" $p")
+    }
+    "$out$line\n"
+}
+
+fn flag_lines(flags: Vec<Flag>) -> str {
+    let out = ""
+    for f in flags {
+        let name = if f.value.is_empty() { f.name.clone() } else { "${f.name} ${f.value}" }
+        while name.len() < 24 { name.push(" ") }
+        out.push("  $name ${if f.required { "required: " } else { "" }}${f.meaning}${if f.repeat { "; may be repeated" } else { "" }}\n")
+    }
+    out
+}
+
+pub fn help_for(c: Command) -> str {
+    let options = if c.options.is_empty() { "" } else { "${flag_lines(c.options)}\n" }
+    "${usage_of(c)}\n${c.meaning}\n\n${options}Example:\n  ${c.example}\n"
+}
+
+pub fn help_for_all() -> str {
+    let out = "wiki [--vault DIR] COMMAND        a wiki of Markdown files, for people and their agents\n\"wiki help COMMAND\" explains one command, and \"wiki help --json\" lists all as data.\n"
+    let group = ""
+    for c in commands() {
+        if c.group != group { group = c.group.clone(); out.push("\n$group\n") }
+        for l in usage_of(c).lines() { out.push("  $l\n") }
+        out.push("        ${c.meaning}\n")
+    }
+    "$out\nEvery command\n${flag_lines(shared_flags())}
+Every change goes into Git, together with the text that it replaces. When Git cannot take the old text,
+a copy goes to .wiki/kept/. The answer \"busy\" means that nothing was stored: repeat the call.
+"
+}

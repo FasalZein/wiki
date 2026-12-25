@@ -3,58 +3,6 @@ namespace wiki
 /// The version of the program. A release has the tag `v` and this number.
 const VERSION: str = "0.1.0"
 
-const USAGE: str = """
-wiki [--vault DIR] COMMAND        a wiki of Markdown files, for people and their agents
-
-Start
-  init [DIR] [--rules strict|simple]
-                       make a folder a wiki; files that are there stay as they are. It also tells Git
-                       to leave the line ends of pages alone (.gitattributes)
-  new TITLE [--about TEXT] [--text TEXT | --file FILE] [--source WHERE]...
-      [--project NAME | --personal] [--type TYPE] [--name FILE-NAME]
-                       make a page; the program writes the header
-                       types: Topic, Runbook, Decision, Lesson, Source, Project
-
-Read
-  find WORDS [--project NAME | --personal] [--type TYPE] [--status STATUS] [--limit N]
-             [--deprecated] [--inbox] [--archive]
-                       search; the last three switches bring in pages that are left out otherwise
-       [--github] [--sessions [--since DATE|DAYSd]] [--timeout SECONDS]
-                       also search GitHub (needs --project) and old sessions of the Pi agent (last
-                       30 days); these results are listed apart, and nobody checked them
-  show PATH [--section HEADING]
-                       a page with its digest, trust, age, links and backlinks
-  inbox                suggestions that wait
-  match FILE           pages whose applies_to covers a file, or repository:path; one line each
-  patterns             path, title and applies_to of every live page, as JSON
-
-Change
-  write PATH --file FILE [--expect DIGEST]
-                       store a page with its header. To replace a page, give the digest that "show"
-                       printed: it proves which text you changed
-  suggest PATH --file FILE [--expect DIGEST]
-                       put a page, or a new text for one, in the inbox for somebody else to check
-  accept INBOX-PATH --expect DIGEST [--by NAME | --owner] [--ran TEXT]
-                       make the suggestion with this digest live. With the strict rules, decisions and
-                       personal pages need --owner. A runbook stays a draft unless --ran names the
-                       steps that were run
-  reject INBOX-PATH --reason TEXT
-
-Care
-  check [--repo NAME=CHECKOUT]    check every page; --repo may be repeated
-  clean [--apply]      list pages for the archive; --apply moves them
-  index                write the lists again, for example after a git pull
-  sync [--full]        bring the search index up to date; --full reads every page
-  version
-
-Every change goes into Git, together with the text that it replaces. When Git cannot take the old text,
-a copy goes to .wiki/kept/. The answer "busy" means that nothing was stored: repeat the call. --by NAME
-says who makes a change.
-A terminal shows plain text, and a program gets JSON. --plain and --json choose one.
---file - reads standard input. The wiki is --vault or WIKI_VAULT. --index FILE puts the search index
-somewhere else than ~/.cache/wiki.
-"""
-
 @derive(std.Json)
 struct ErrorBody { code: str, message: str, problems: Vec<Problem> }
 @derive(std.Json)
@@ -82,67 +30,19 @@ struct IndexOut { ok: bool, generated: Vec<str>, warnings: Vec<Problem> }
 @derive(std.Json)
 struct InitOut { ok: bool, started: Started }
 @derive(std.Json)
+struct SkillText { name: str, text: str }
+@derive(std.Json)
+struct SkillOut { ok: bool, skill: SkillText }
+@derive(std.Json)
+struct SkillListOut { ok: bool, files: Vec<str> }
+@derive(std.Json)
+struct SkillInstallOut { ok: bool, version: str, installed: Vec<SkillPlace> }
+@derive(std.Json)
 struct InboxOut { ok: bool, suggestions: Vec<Suggestion> }
 @derive(std.Json)
 struct PatternPage { path: str, title: str, applies_to: Vec<str> }
 @derive(std.Json)
 struct PatternsOut { ok: bool, pages: Vec<PatternPage> }
-
-/// `args` is the number of arguments, and `least` how many of them must be there.
-struct Command { name: str, args: u64, least: u64, options: Vec<str> }
-
-fn commands() -> Vec<Command> {
-    [
-        Command { name: "init", args: 1, least: 0, options: ["--rules", "--by"] },
-        Command { name: "new", args: 1, least: 1, options: ["--about", "--text", "--file", "--source", "--project", "--personal", "--type", "--name", "--by"] },
-        Command { name: "find", args: 1, least: 1, options: ["--project", "--personal", "--type", "--status", "--limit", "--deprecated", "--inbox", "--archive",
-            "--github", "--sessions", "--since", "--timeout"] },
-        Command { name: "show", args: 1, least: 1, options: ["--section"] },
-        Command { name: "match", args: 1, least: 1, options: [] },
-        Command { name: "inbox", args: 0, least: 0, options: [] },
-        Command { name: "patterns", args: 0, least: 0, options: [] },
-        Command { name: "suggest", args: 1, least: 1, options: ["--file", "--expect", "--by"] },
-        Command { name: "accept", args: 1, least: 1, options: ["--expect", "--by", "--owner", "--ran"] },
-        Command { name: "reject", args: 1, least: 1, options: ["--reason", "--by"] },
-        Command { name: "write", args: 1, least: 1, options: ["--file", "--expect", "--by"] },
-        Command { name: "check", args: 0, least: 0, options: ["--repo"] },
-        Command { name: "clean", args: 0, least: 0, options: ["--apply", "--by"] },
-        Command { name: "index", args: 0, least: 0, options: [] },
-        Command { name: "sync", args: 0, least: 0, options: ["--full"] },
-        Command { name: "version", args: 0, least: 0, options: [] },
-        Command { name: "help", args: 0, least: 0, options: [] },
-    ]
-}
-
-/// Other likely words, with the command that does the job.
-const OTHER_NAMES: [(str, str); 30] = [
-    ("start", "init"), ("setup", "init"), ("create", "new"), ("add", "suggest"), ("note", "suggest"), ("update", "write"), ("edit", "write"),
-    ("capture", "suggest"), ("remember", "suggest"), ("pending", "inbox"), ("suggestions", "inbox"), ("search", "find"), ("query", "find"), ("grep", "find"), ("ask", "find"),
-    ("recall", "find"), ("lookup", "find"), ("seek", "find"), ("locate", "find"),
-    ("get", "show"), ("read", "show"), ("open", "show"), ("cat", "show"), ("lint", "check"), ("doctor", "check"), ("validate", "check"),
-    ("verify", "check"), ("approve", "accept"), ("archive", "clean"), ("type", "help"),
-]
-
-/// The command that an unknown word most likely means. A word that looks like searching always gives
-/// `find`: a search does no harm, and it is what most callers with a wrong word wanted.
-pub fn nearest_command(word: str) -> str {
-    let low = std.text.ascii_lower_str(word)
-    for pair in OTHER_NAMES { if pair.0 == low { return pair.1.clone() } }
-    for part in ["search", "find", "query", "recall", "lookup", "grep"] { if low.contains(part) { return "find" } }
-    let best = "help"
-    let least: u64 = 4
-    for c in commands() {
-        let d = std.text.damerau_levenshtein(low, c.name, 3) ?? 4
-        if d < least && d < std.num.max(c.name.len(), low.len()) { least = d; best = c.name.clone() }
-    }
-    // A slip in another name counts only when it is small, because those names are many and short.
-    for pair in OTHER_NAMES {
-        let d = std.text.damerau_levenshtein(low, pair.0, 3) ?? 4
-        if d > (pair.0.len() + 1) / 3 { continue }
-        if d < least || (d == least && pair.1 == "find") { least = d; best = pair.1.clone() }
-    }
-    best
-}
 
 const DAY: i64 = 86_400_000_000_000
 
@@ -164,41 +64,11 @@ fn sessions_root() -> str needs { std.sys.Env } {
     "${home()}/.pi/agent/sessions"
 }
 
-struct Args { words: Vec<str>, values: Map<str, Vec<str>> }
-
-fn Args.has(a: Args, name: str) -> bool { a.values.contains(name) }
-fn Args.get(a: Args, name: str) -> str {
-    let all = a.values.get_cloned(name) ?? []
-    if all.is_empty() { "" } else { all[all.len() - 1].clone() }
-}
-
-fn parse_args(argv: Vec<str>) -> Args fails { Failure } {
-    let a = Args { words: [], values: Map.new() }
-    let i: u64 = 0
-    let literal = false
-    let switches: Vec<str> = ["--json", "--plain", "--full", "--personal", "--deprecated", "--inbox", "--archive", "--owner", "--apply", "--github", "--sessions"]
-    let with_value: Vec<str> = ["--vault", "--index", "--project", "--type", "--status", "--limit", "--section", "--file", "--expect", "--by", "--reason", "--repo", "--since", "--timeout", "--ran", "--rules", "--about", "--text", "--source", "--name"]
-    while i < argv.len() {
-        let arg = argv[i].clone()
-        i += 1
-        if literal || !arg.starts_with("--") { a.words.push(arg); continue }
-        if arg == "--" { literal = true; continue }
-        if arg == "--help" { a.words = ["help"]; return a }
-        if switches.contains(arg) { a.values.push_entry(arg, ""); continue }
-        if !with_value.contains(arg) { fail refuse("usage", "Unknown option $arg. Run \"help\"") }
-        if i == argv.len() { fail refuse("usage", "$arg needs a value") }
-        a.values.push_entry(arg, argv[i].clone())
-        i += 1
-    }
-    a
-}
-
 /// The index file for a vault. A path inside the vault is refused, because the index is not knowledge.
 fn index_file(vault: str, chosen: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Failure, std.sys.IoError } {
     let file = chosen.clone()
     if file.is_empty() {
-        let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
-        if base.is_empty() { base = "${home()}/.cache" }
+        let base = user_folder("XDG_CACHE_HOME", ".cache")
         if !is_full(base) { fail refuse("usage", "Set HOME, XDG_CACHE_HOME or --index") }
         file = native("$base/wiki/${std.text.fmt_hex_u64(std.hash.xxh64(vault, 0), 16)}.idx")
     }
@@ -235,48 +105,97 @@ fn input(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failure, 
     match (try std.text.from_utf8(bytes)) { .Ok(s) => s.clone(), .Err(_) => fail refuse("usage", "$file is not valid UTF-8") }
 }
 
+/// Prints the help for all commands or for one, as text or as data. Without any word the call was wrong.
+fn help(a: Args) -> u8 needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let words = a.words.clone()
+    if !words.is_empty() && words[0] == "help" {
+        if words.len() > 2 { fail refuse("usage", "help takes the name of one command") }
+        words = if words.len() == 2 { [words[1].clone()] } else if a.has("--help") { ["help"] } else { [""] }
+    }
+    let about = if words.is_empty() || words[0].is_empty() { Vec.new() } else { [known_command(words[0])?].to_vec() }
+    if a.has("--json") { emit(HelpOut { ok: true, version: VERSION.clone(), commands: if about.is_empty() { commands() } else { about }, options: shared_flags() })? }
+    else { std.sys.Stdio.write_out(if about.is_empty() { help_for_all() } else { help_for(about[0]) })? }
+    if words.is_empty() && !a.has("--help") { 2 } else { 0 }
+}
+
+/// What the options say about the header of a page.
+fn edits_of(a: Args) -> Edits {
+    let e = Edits {}
+    if a.has("--title") { e.title = .Some(a.get("--title")) }
+    if a.has("--about") { e.about = .Some(a.get("--about")) }
+    if a.has("--status") { e.status = .Some(a.get("--status")) }
+    if a.has("--superseded-by") { e.superseded_by = .Some(slashes(a.get("--superseded-by")).trim()) }
+    if a.has("--tags") { e.tags = .Some(filled(a.get("--tags").split(","))) }
+    if a.has("--asked-as") { e.asked_as = .Some(filled(a.all("--asked-as"))) }
+    if a.has("--applies-to") { e.applies_to = .Some(filled(a.all("--applies-to"))) }
+    e
+}
+
+/// The texts that hold something, without the blanks around them.
+fn filled(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in all { if !s.trim().is_empty() { out.push(s.trim()) } }
+    out
+}
+
+/// Prints the skill, names its files, or installs it. Like the help it is text unless somebody asks for JSON.
+fn skill(a: Args, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    if (a.has("--to") || a.has("--replace")) && !a.has("--install") { fail refuse("usage", "--to and --replace go with --install") }
+    if (a.has("--install") && (a.has("--list") || !name.is_empty())) || (a.has("--list") && !name.is_empty()) { fail refuse("usage", "Use one of NAME, --list and --install") }
+    if a.has("--to") && a.get("--to").trim().is_empty() { fail refuse("usage", "--to names a skills folder") }
+    if a.has("--install") {
+        let done = install_skill(a.get("--to"), a.has("--replace"))?
+        say(wants_plain(a), plain_skill(done), SkillInstallOut { ok: true, version: VERSION.clone(), installed: done })?
+    } else if a.has("--list") {
+        say(!a.has("--json"), "${std.text.join(skill_names(), "\n")}\n", SkillListOut { ok: true, files: skill_names() })?
+    } else {
+        let text = skill_text(name)?
+        say(!a.has("--json"), text, SkillOut { ok: true, skill: SkillText { name: if name.is_empty() { "SKILL.md" } else { name.clone() }, text: text.clone() } })?
+    }
+}
+
 /// Runs one command and returns the exit status.
 pub fn run(argv: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError, BadIndex } {
     let a = parse_args(argv)?
-    if a.words.is_empty() || a.words[0] == "help" { std.sys.Stdio.write_out(USAGE)?; return if a.words.is_empty() { 2 } else { 0 } }
+    if a.has("--version") { std.sys.Stdio.write_out("wiki $VERSION\n")?; return 0 }
+    if a.words.is_empty() || a.has("--help") || a.words[0] == "help" { return help(a)? }
     let name = a.words[0].clone()
     let plain = wants_plain(a)
-    let all = commands()
-    let at = all.find_index({ c => c.name == name }) ?? all.len()
-    if at == all.len() { fail refuse("usage", "Unknown command \"$name\". Use \"${nearest_command(name)}\"") }
-    for o in a.values.keys_view() {
-        if o == "--json" || o == "--plain" || o == "--vault" || o == "--index" { continue }
-        if !all[at].options.contains(o) { fail refuse("usage", "$name does not take $o") }
-    }
-    if a.words.len() > all[at].args + 1 || a.words.len() < all[at].least + 1 {
-        fail refuse("usage", if all[at].args == 0 { "$name takes no argument" } else { "$name takes one argument; put words with spaces in quotes" })
-    }
-    let arg = if a.words.len() == 2 { a.words[1].clone() } else { "" }
+    fits(known_command(name)?, a)?
+    let arg = if a.words.len() > 1 { a.words[1].clone() } else { "" }
     // Windows completes the path of a page with backslashes.
     if name != "init" && name != "new" && name != "find" && name != "match" { arg = slashes(arg) }
+    let second = if a.words.len() > 2 { slashes(a.words[2]) } else { "" }
     if name == "version" { std.sys.Stdio.write_out("wiki $VERSION\n")?; return 0 }
-    if is_human(a.get("--by")) { fail refuse("owner", "--by names an agent, a program or a person, without \"human:\". Only accept --owner writes an approval of the owner") }
-    if !find_secrets(a.get("--by")).is_empty() || (name != "find" && !find_secrets(arg).is_empty()) { fail refuse("secret", "The name or the path looks like it holds a secret, and Git would keep it for good") }
+    if is_human(a.get("--by")) { fail refuse("owner", "--by names an agent, a program or a person, without \"human:\". An approval of the owner comes from accept with --owner-said or --owner") }
+    if !find_secrets(a.get("--by")).is_empty() || (name != "find" && !find_secrets("$arg\n$second").is_empty()) { fail refuse("secret", "The name or the path looks like it holds a secret, and Git would keep it for good") }
 
+    if name == "skill" { skill(a, arg)?; return 0 }
     let chosen = a.get("--vault")
+    // An empty variable in a script would send the change into the default wiki.
+    if a.has("--vault") && chosen.trim().is_empty() { fail refuse("usage", "--vault is empty. Name the folder of the wiki, or leave --vault out to take WIKI_VAULT or the default wiki") }
     if chosen.is_empty() { chosen = std.sys.Env.var("WIKI_VAULT") ?? "" }
     if name == "init" {
         // A folder that is named here goes before the one of an older wiki in WIKI_VAULT.
         let dir = if !arg.is_empty() { arg.clone() } else if a.has("--vault") { a.get("--vault") } else { "." }
-        let rules = if a.has("--rules") { a.get("--rules") } else { "strict" }
-        if rules != "strict" && rules != "simple" { fail refuse("usage", "--rules is strict or simple") }
+        let rules = a.get("--rules")
+        if a.has("--rules") && rules != "strict" && rules != "simple" { fail refuse("usage", "--rules is strict or simple") }
         std.sys.Fs.make_dir_all(dir)?
         let root = full_folder(dir)?
-        let done = init(Place { root: root.clone(), index: index_file(root, a.get("--index"))?, by: a.get("--by"), strict: rules == "strict" })?
+        check_own(root)?
+        let done = start_wiki(root, index_file(root, a.get("--index"))?, a.get("--by"), rules, a.has("--default"))?
         say(plain, plain_started(done), InitOut { ok: true, started: done })?
         return 0
     }
-    if chosen.is_empty() { fail refuse("usage", "Which wiki? Set WIKI_VAULT or give --vault DIR. \"wiki init DIR\" starts a new one") }
+    if chosen.is_empty() { chosen = default_vault()? }
+    if chosen.is_empty() { fail refuse("usage", "Which wiki? Give --vault DIR, set WIKI_VAULT, or name a default wiki: \"wiki init DIR --default\". \"wiki init DIR\" starts a new one") }
     if !std.sys.Fs.exists(chosen)? { fail refuse("usage", "There is no folder $chosen. \"wiki init $chosen\" starts a wiki there") }
     let root = full_folder(chosen)?
     if !is_wiki(root) { fail refuse("usage", "This folder is not a wiki yet: $root. \"wiki init $root\" makes it one, and leaves the files in it as they are") }
+    check_own(root)?
     let strict = read_settings(root)?.strict
+    if is_cut_off(root) { recover(Place { root: root.clone(), index: index_file(root, a.get("--index"))?, by: a.get("--by"), strict })? }
 
     if name == "match" {
         let .Some(file) = repo_file(arg) else { return 0 }
@@ -357,22 +276,25 @@ pub fn run(argv: Vec<str>) -> u8
         let user = user_name()
         let author = if a.has("--by") { a.get("--by") } else if user.is_empty() { "person:unknown" } else { "person:$user" }
         let done = new_page(p, NewPage { title: arg, kind: a.get("--type"), project: a.get("--project"), personal: a.has("--personal"), name: a.get("--name"),
-            about: a.get("--about"), sources: a.values.get_cloned("--source") ?? [], body, author })?
+            about: a.get("--about"), sources: a.all("--source"), body, author, more: edits_of(a), wait: a.has("--suggest") })?
         say(plain, plain_written(done), WriteOut { ok: true, written: done })?
     } else if name == "write" || name == "suggest" {
-        if !a.has("--file") { fail refuse("usage", "$name needs --file FILE, or --file - for standard input") }
-        let text = input(a.get("--file"))?
-        let done = if name == "write" { write_page(p, arg, text, a.get("--expect"))? } else { suggest(p, arg, text, a.get("--expect"))? }
+        let edits = edits_of(a)
+        if !a.has("--file") && edits.is_none() { fail refuse("usage", "$name needs --file FILE, or --file - for standard input. To change only the header, give --title, --about, --status, --superseded-by, --tags, --asked-as or --applies-to") }
+        let text: Option<str> = if a.has("--file") { .Some(input(a.get("--file"))?) } else { .None }
+        let done = change(p, arg, text, edits, a.get("--expect"), name == "suggest")?
+        say(plain, plain_written(done), WriteOut { ok: true, written: done })?
+    } else if name == "move" {
+        let done = relocate(p, arg, second, a.get("--expect"))?
         say(plain, plain_written(done), WriteOut { ok: true, written: done })?
     } else if name == "accept" {
         if a.has("--owner") && a.has("--by") { fail refuse("usage", "Use --owner or --by, not both") }
-        if a.get("--expect").is_empty() { fail refuse("usage", "accept needs --expect DIGEST of the suggestion you read. \"show\" and \"inbox\" give it") }
+        if a.has("--owner-said") && is_blank(a.get("--owner-said")) { fail refuse("usage", "--owner-said holds the words with which the owner said yes") }
         if a.has("--ran") && a.get("--ran").trim().is_empty() { fail refuse("usage", "--ran names the steps that were run") }
-        let done = accept(p, arg, a.get("--expect"), Approval { owner: a.has("--owner"), by: a.get("--by"), ran: a.get("--ran") })?
+        let done = accept(p, arg, a.get("--expect"), Approval { owner: a.has("--owner"), by: a.get("--by"), ran: a.get("--ran"), said: a.get("--owner-said") })?
         say(plain, plain_written(done), WriteOut { ok: true, written: done })?
     } else if name == "reject" {
-        if a.get("--reason").trim().is_empty() { fail refuse("usage", "reject needs --reason TEXT") }
-        let done = reject(p, arg, a.get("--reason"))?
+        let done = reject(p, arg, a.get("--expect"), a.get("--reason"))?
         say(plain, plain_written(done), WriteOut { ok: true, written: done })?
     } else if name == "clean" {
         let done = clean(p, a.has("--apply"))?
@@ -383,11 +305,12 @@ pub fn run(argv: Vec<str>) -> u8
         say(plain, "$words${plain_problems(done.warnings)}", IndexOut { ok: true, generated: done.generated, warnings: done.warnings })?
     } else {
         let repos: Map<str, str> = Map.new()
-        for r in a.values.get_cloned("--repo") ?? [] {
+        for r in a.all("--repo") {
             let .Some(eq) = (try r.find("=")).ok() else { fail refuse("usage", "Write --repo NAME=CHECKOUT") }
             repos.insert(r[0..eq].clone(), r[eq + 1..].clone())
         }
         let report = check(root, sync(root, p.index, false)?.index, strict, repos, std.sys.Clock.wall().ns)?
+        for w in old_skills() { report.problems.push(w.clone()); report.warnings += 1 }
         let ok = report.errors == 0
         say(plain, plain_check(report), CheckOut { ok, report })?
         return if ok { 0 } else { 1 }

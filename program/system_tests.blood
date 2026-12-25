@@ -13,10 +13,10 @@ test "a line for PowerShell keeps every sign of the path" {
 }
 
 test "the process in between takes only Git commands as this program writes them" {
-    for good in ["init -q", "status --porcelain=v1 -z --no-renames --untracked-files=all -- a.md --edit", "ls-tree -r -z --name-only 0123abcd", "check-attr -z text eol -- a.md",
+    for good in ["-c user.useConfigOnly=true var GIT_COMMITTER_IDENT", "init -q", "status --porcelain=v1 -z --no-renames --untracked-files=all -- a.md --edit", "ls-tree -r -z --name-only 0123abcd", "check-attr -z text eol -- a.md",
         "-c commit.gpgSign=false commit -q --only -m --edit -m x -- a.md", "-c commit.gpgSign=false commit -q --only -F f --pathspec-from-file=p --pathspec-file-nul"] { assert own_git(good.split(" ")) }
     for bad in ["cmd.exe /c calc", "calc", "", "-c", "-c alias.x=!calc x", "-c commit.gpgSign=false alias", "-c commit.gpgSign=false status", "-c commit.gpgSign=false commit --edit", "commit -q -S", "commit -q --only -- a.md", "commit", "commit -m x -e",
-        "init --template=x", "diff --ext-diff", "status -v", "--exec-path=x status", "ls-files -m x", "difftool -x calc", "rev-parse x", "-- status"] { assert !own_git(bad.split(" ")) }
+        "init --template=x", "diff --ext-diff", "status -v", "--exec-path=x status", "ls-files -m x", "difftool -x calc", "rev-parse x", "-- status", "var GIT_EDITOR", "-c user.useConfigOnly=true var GIT_COMMITTER_IDENT -l", "-c user.useConfigOnly=true status"] { assert !own_git(bad.split(" ")) }
 }
 
 test "a literal prefix of Windows goes away where a plain path says the same" {

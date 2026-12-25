@@ -1,0 +1,105 @@
+namespace wiki
+
+/// Words that YAML reads as something else than a text.
+const YAML_WORDS: [str; 8] = ["2026", "true", "null", "no", "~", "1e3", "2026-12-25", "draft"]
+
+/// What a caller could say about the header, with signs that mean something in YAML.
+fn some_edits(mut t: std.Tape) -> Edits {
+    let e = Edits {}
+    if t.pick(2) == 0 { e.about = .Some(if t.pick(3) == 0 { YAML_WORDS[t.pick(YAML_WORDS.len())].clone() } else { "a${odd_line(mut t, 4)}" }) }
+    if t.pick(3) == 0 { e.title = .Some("a${odd_line(mut t, 4)}") }
+    if t.pick(2) == 0 { e.status = .Some("draft") }
+    if t.pick(2) == 0 { e.tags = .Some(["a${odd_line(mut t, 2)}", "7"]) }
+    if t.pick(2) == 0 { e.asked_as = .Some(["a${odd_line(mut t, 3)}"]) }
+    if t.pick(3) == 0 { e.applies_to = .Some([]) }
+    e
+}
+
+/// The keys that nobody named, and the body, are as before.
+fn rest_of(text: str, e: Edits) -> str fails { Problem } {
+    let names: Vec<str> = ["generated", "verified"]
+    for l in e.lines() { names.push(l.0.clone()) }
+    let note = parse_note(text)?
+    "${without(note.data, names)}\n${note.body}"
+}
+
+fn edits_hold(mut t: std.Tape) -> bool fails { Problem } {
+    let page = valid_page(mut t)
+    let e = some_edits(mut t)
+    let once = with_edits(page, e)?
+    if with_edits(once, e)? != once || rest_of(once, e)? != rest_of(page, e)? { return false }
+    let seen = read_page(once)?
+    if e.title is .Some(s) { if seen.title != s.trim() { return false } }
+    if e.about is .Some(s) { if seen.description != s.trim() { return false } }
+    if e.asked_as is .Some(all) { if seen.asked_as != [all[0].trim()] { return false } }
+    // A change of the header takes the writer from the page that it changed, or none.
+    let forged = written_by(once, "agent/other", "2026-12-25T00:00:00Z")?
+    if value_at(written_as(forged, page)?, "generated") != value_at(page, "generated") || rest_of(written_as(forged, page)?, e)? != rest_of(page, e)? { return false }
+    let plain = drop_header(page, "generated")?
+    if written_as(forged, plain)?.contains("agent/other") { return false }
+    // Another writer and a check make no other text, and any other sign does.
+    let next = written_by(set_header(once, "verified", "{ by: x, at: 2026-12-25 }")?, "agent/${odd_line(mut t, 2)}", "2026-12-25T00:00:00Z")?
+    same_text(once, next) && !same_text(once, "$next.") && rest_of(next, e)? == rest_of(page, e)?
+}
+
+/// The page that replaces another one is found again from any folder. The writer stays when only the header changes.
+fn retired_page_holds(mut t: std.Tape) -> bool fails { Failure, Problem } {
+    let page = valid_page(mut t)
+    let at = HOMES[t.pick(HOMES.len())].clone()
+    let to = TARGETS[t.pick(TARGETS.len())].clone()
+    let next = with_edits(page, replaced_by(at, Edits { superseded_by: .Some(to.clone()) })?)?
+    let seen = read_page(next)?
+    let light = some_edits(mut t)
+    light.about = .None
+    light.status = .None
+    seen.status == "deprecated" && header_path(at, seen.superseded_by) == to && same_body(page, next) && same_body(next, with_edits(next, light)?) && !same_body(next, "$next.")
+}
+
+test "a retired page names the one that replaces it, and a new header is no new text" {
+    verify.property(name: "retired_page", seed: 44, trials: 500) { mut t =>
+        let done: Option<bool> = try retired_page_holds(mut t)
+        done ?? false
+    }
+}
+
+test "options change their header keys and nothing else, and once is enough" {
+    verify.property(name: "header_edits", seed: 41, trials: 500) { mut t => edits_hold(mut t) ?? false }
+}
+
+test "a text without a header gets the one of the page, and stays as it is" {
+    verify.property(name: "borrowed_header", seed: 42, trials: 500) { mut t =>
+        let page = valid_page(mut t)
+        let body = "x${odd_lines(mut t)}"
+        let made = with_body(page, body)
+        let same = false
+        if (try parse_note(page)) is .Ok(was) { if (try parse_note(made)) is .Ok(now) { same = now.body == body && now.data.encode() == was.data.encode() } }
+        same && with_body(page, "\u{FEFF}$body") == made && with_body("no header", body) == body
+    }
+}
+
+/// The words of the owner come back as they were said, and the page tells the way.
+fn words_kept(mut t: std.Tape) -> bool fails { Problem } {
+    let waits = set_header(valid_page(mut t), "suggested", "{ to: \"a.md\", base: \"none\", at: \"2026-12-25T00:00:00Z\" }")?
+    let a = Approval { by: "agent/x", said: "a${odd_lines(mut t)}${odd_line(mut t, 4)}" }
+    let live = accepted_text(waits, read_page(waits)?, a, "2026-12-25T00:00:00Z")?
+    let page = read_page(live)?
+    page.trust == SAID && page.owned && page.verified.via == "agent/x" && page.verified.said == a.said && read_page("$live.")?.trust == CHANGED
+}
+
+test "the words of the owner are kept as they are" {
+    verify.property(name: "words_kept", seed: 43, trials: 500) { mut t => words_kept(mut t) ?? false }
+}
+
+test "every option has one kind, and one place in a command" {
+    let kinds: Map<str, bool> = Map.new()
+    for f in shared_flags() { kinds.insert(f.name.clone(), f.value.is_empty()) }
+    for c in commands() {
+        let seen: Set<str> = Set.new()
+        for f in c.options {
+            assert seen.insert(f.name.clone()) && !shared_flags().any({ s => s.name == f.name })
+            if kinds.get_cloned(f.name) is .Some(switch) { assert switch == f.value.is_empty() }
+            kinds.insert(f.name.clone(), f.value.is_empty())
+            assert nearest_flag(f.name, c.options) == f.name
+        }
+    }
+}

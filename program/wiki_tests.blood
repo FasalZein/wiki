@@ -299,7 +299,7 @@ fn survives_a_cut(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, st
     let _ = std.sim.Disk.run(.Cut { at: t.uint_span(1, 70), before: t.pick(2) == 0 })?
     let _: Option<Written> = if what == 0 { try write_page(p, "topics/one.md", next, expect) }
         else if what == 1 { try accept(p, inbox, waits_as(p, inbox), Approval { by: "process:x" }) }
-        else { try reject(p, inbox, "no") }
+        else { try reject(p, inbox, waits_as(p, inbox), "no") }
     let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1000) })?
 
     let now = body_at(page)
@@ -318,7 +318,7 @@ fn survives_a_cut(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, st
         return body_at(page) == "new text" && read_or_none("/vault/$inbox").is_empty()
     }
     if !kept { return body_at(gone) == "new text" }
-    let _ = reject(p, inbox, "no")?
+    let _ = reject(p, inbox, waits_as(p, inbox), "no")?
     body_at(gone) == "new text" && read_or_none("/vault/$inbox").is_empty()
 }
 
