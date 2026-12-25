@@ -85,6 +85,6 @@ try {
     const found = new Set(values.filter(([, value]) => all.includes(value)).map(([name]) => name));
     assert.equal(found.size, 0, [...found].join(", "));
   });
-} finally { rmSync(base, { recursive: true, force: true }); }
+} finally { rmSync(base, { recursive: true, force: true, maxRetries: 20 }); }
 console.log(failed ? failed + " failed" : "all passed");
 process.exitCode = failed ? 1 : 0;

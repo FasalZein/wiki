@@ -1,0 +1,146 @@
+# Builds wiki.exe, tests that very program, and packs the download for Windows.
+name: Windows
+on:
+  push:
+    branches: [windows, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD_QUERY_V2_COLD: "1"
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_SHA256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: blood.zip
+          key: blood-${{ env.BLOOD_SHA256 }}
+      - name: Compiler
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path blood.zip)) { Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile blood.zip }
+          if ((Get-FileHash blood.zip).Hash -ne $env:BLOOD_SHA256) { throw "The compiler has another checksum" }
+          Expand-Archive blood.zip "$env:RUNNER_TEMP/blood"
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      # The Git of the runner writes CRLF into a checkout. The build takes the files as they are in Git.
+      - name: Source
+        run: |
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/src" | Out-Null
+          git -c core.autocrlf=false archive -o "$env:RUNNER_TEMP/src.tar" HEAD
+          tar -xf "$env:RUNNER_TEMP/src.tar" -C "$env:RUNNER_TEMP/src"
+          git config --system --get core.autocrlf; git --version; clang --version; node --version
+      - name: Check
+        working-directory: ${{ runner.temp }}/src/program
+        run: |
+          blood pkg fetch; if ($LASTEXITCODE) { exit 1 }
+          blood check; if ($LASTEXITCODE) { exit 1 }
+          blood lint; if ($LASTEXITCODE) { exit 1 }
+      - name: Build
+        working-directory: ${{ runner.temp }}/src/program
+        run: ./build-windows.ps1 -Out "$env:RUNNER_TEMP/wiki.exe"
+      - name: Needs no file that Windows does not have
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $said = & $vs /DEPENDENTS "$env:RUNNER_TEMP/wiki.exe"; $said
+          $dlls = $said | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' }
+          if (-not $dlls) { throw "dumpbin named no file" }
+          $other = $dlls | Where-Object { $_ -notmatch '^(KERNEL32|WS2_32|bcrypt|api-ms-win-core-[a-z0-9-]+)\.dll$' }
+          if ($other) { throw "The program needs $other" }
+      - name: Unit tests
+        id: unit
+        working-directory: ${{ runner.temp }}/src/program
+        run: blood test --timeout=100
+      - name: Test scripts
+        if: ${{ !cancelled() && (steps.unit.outcome == 'success' || steps.unit.outcome == 'failure') }}
+        working-directory: ${{ runner.temp }}/src/program
+        run: |
+          $bad = @()
+          foreach ($t in "start", "windows", "places", "secrets", "safety", "everyday") {
+            "== $t"; $clock = [Diagnostics.Stopwatch]::StartNew()
+            node "test/$t.mjs" "$env:RUNNER_TEMP/wiki.exe" | Tee-Object -Variable said; if ($LASTEXITCODE) { $bad += $t }
+            "== $t : $(@($said | Where-Object { $_ -match '^ok ' }).Count) ok, $(@($said | Where-Object { $_ -match '^FAIL' }).Count) failed, $([int]$clock.Elapsed.TotalSeconds) s"
+          }
+          if ($bad) { throw "Failed: $bad" }
+      # Git writes the archive, so it names no person and no computer, and holds every file in Git.
+      - name: Pack
+        id: pack
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = [regex]::Match((Get-Content -Raw program/package.blood), 'version: "(.*?)"').Groups[1].Value
+          $name = "wiki-$version-windows-x86_64"
+          $inside = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$env:RUNNER_TEMP/wiki.exe"))
+          foreach ($bad in "\Users\", "/Users/", "/home/", "runneradmin", "D:\a\", $env:COMPUTERNAME) { if ($inside.Contains($bad) -or $inside.Contains(($bad.ToCharArray() -join "`0"))) { throw "The program holds a path of this computer: $bad" } }
+          New-Item -ItemType Directory dist | Out-Null
+          git -c core.autocrlf=false archive --format=zip "--prefix=$name/" "--add-file=$env:RUNNER_TEMP/wiki.exe" -o "dist/$name.zip" HEAD
+          if ($LASTEXITCODE) { exit 1 }
+          [IO.File]::WriteAllText("$PWD/dist/$name.zip.sha256", (Get-FileHash "dist/$name.zip").Hash.ToLower() + "  $name.zip`n")
+          Get-Content "dist/$name.zip.sha256"
+      - name: Install as the README says
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $steps = [regex]::Match((Get-Content -Raw README.md), '(?s)```powershell\r?\n(.*?)```').Groups[1].Value
+          foreach ($shell in "powershell", "pwsh") {
+            $at = "$env:RUNNER_TEMP/install-$shell"; New-Item -ItemType Directory $at | Out-Null; Copy-Item dist/* $at
+            Set-Content "$at/steps.ps1" ('$ErrorActionPreference = "Stop"' + "`n" + $steps)
+            Push-Location $at; $said = & $shell -NoProfile -ExecutionPolicy Bypass -File steps.ps1; Pop-Location
+            if ($LASTEXITCODE -or "$said" -notmatch '^wiki \d+\.\d+\.\d+$') { throw "$shell : $said" }
+            if (-not [Environment]::GetEnvironmentVariable("Path", "User").Contains("Programs\wiki")) { throw "The path is not set" }
+            "$shell : $said"
+          }
+          $path = (Get-Item HKCU:\Environment).GetValue("Path", "", "DoNotExpandEnvironmentNames")
+          if (@($path -split ";" | Where-Object { $_ -like "*\Programs\wiki" }).Count -ne 1) { throw "A second installation adds the path again" }
+      # Line by line, as a terminal takes a pasted text. The good file must be installed, and nothing of a damaged one.
+      - name: Paste the steps of the README
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        run: |
+          $steps = [regex]::Match((Get-Content -Raw README.md), '(?s)```powershell\r?\n(.*?)```').Groups[1].Value
+          $exe = "$env:LOCALAPPDATA\Programs\wiki\wiki.exe"
+          foreach ($shell in "powershell", "pwsh") { foreach ($state in "good", "damaged") {
+            $at = "$env:RUNNER_TEMP/paste-$shell-$state"; New-Item -ItemType Directory $at | Out-Null; Copy-Item dist/* $at
+            if ($state -eq "damaged") { Add-Content (Get-Item "$at/*.zip") "x" }
+            if (Test-Path $exe) { Remove-Item $exe }
+            Push-Location $at; $said = "$($steps + "`n`n" | & $shell -NoProfile -Command -)"; $files = @(Get-ChildItem).Count; Pop-Location
+            "$shell, $state : $said"
+            if ($state -eq "good" -and ($said -notmatch 'wiki \d+\.\d+\.\d+' -or -not (Test-Path $exe))) { throw "Not installed" }
+            if ($state -eq "damaged" -and ($said -notmatch 'damaged' -or (Test-Path $exe) -or $files -ne 2)) { throw "A damaged file was installed" }
+          } }
+          exit 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-download
+          path: dist/
+          if-no-files-found: error
+  # The same download on the Windows that shares its base with Windows 10.
+  older:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: windows-download
+      - shell: pwsh
+        run: |
+          Expand-Archive (Get-Item wiki-*.zip) . ; Set-Location (Get-Item wiki-*-x86_64)
+          $bad = @()
+          foreach ($t in "start", "windows", "places", "secrets", "safety", "everyday") {
+            "== $t"; node "program/test/$t.mjs" ./wiki.exe | Tee-Object -Variable said; if ($LASTEXITCODE) { $bad += $t }
+            "== $t : $(@($said | Where-Object { $_ -match '^ok ' }).Count) ok, $(@($said | Where-Object { $_ -match '^FAIL' }).Count) failed"
+          }
+          if ($bad) { throw "Failed: $bad" }

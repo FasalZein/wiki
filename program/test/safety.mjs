@@ -6,6 +6,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { hideFile, lockFolder, shellPath, showFile, showLine, windows } from "./system.mjs";
 
 const program = resolve(process.argv[2] ?? "");
 const page = (type, title, body, more = "", status = "stable") => `---\ntype: ${type}\ntitle: ${title}\ndescription: About ${title}\nstatus: ${status}\nsources:\n  - resource: https://example.com\ngenerated: { by: agent/writer, at: 2026-12-25T00:00:00Z }\n${more}---\n${body}\n`;
@@ -85,10 +87,10 @@ const cases = {
   },
   "P1 a stored page is reported as stored when the index cannot be written"(v) {
     const wait = v.suggest("topics/a.md", page("Topic", "A", "x")), seen = v.digest(wait), dir = join(v.base, "locked");
-    mkdirSync(dir); chmodSync(dir, 0o555);
+    mkdirSync(dir); const unlock = lockFolder(dir);
     const index = ["--index", join(dir, "x.idx")];
     const written = v.run([...index, "write", "topics/b.md", "--file", "-"], page("Topic", "B", "x")), accepted = v.run([...index, "accept", wait, "--by", "agent/x", "--expect", seen]);
-    chmodSync(dir, 0o755);
+    unlock();
     for (const r of [written, accepted]) {
       assert.deepEqual([r.code, r.json.ok], [0, true], r.text);
       assert.ok(r.json.written.warnings.some((w) => w.rule === "index.behind"));
@@ -171,7 +173,7 @@ const cases = {
       execFileSync("git", ["init", "-q", v.base]);
       assert.ok(v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "x")).written.warnings.some((w) => /not a Git repository/.test(w.message)));
       assert.equal(execFileSync("git", ["-C", v.base, "diff", "--cached", "--name-only"], { encoding: "utf8" }), "");
-    } finally { rmSync(v.base, { recursive: true, force: true }); }
+    } finally { rmSync(v.base, { recursive: true, force: true, maxRetries: 20 }); }
   },
   "P1 a text that somebody wrote by hand is in Git before it goes"(v) {
     const kept = (mark) => assert.ok(v.git("log", "-p", "--all").includes("+" + mark + "\n"), mark + " is in no commit");
@@ -208,7 +210,7 @@ const cases = {
       none.put("topics/a.md", page("Topic", "A", "BY-HAND"));
       const w2 = none.ok(["write", "topics/a.md", "--file", "-", "--expect", none.digest("topics/a.md")], page("Topic", "A", "second")).written.warnings;
       assert.ok(w2.some((x) => x.path === "topics/a.md" && /Git does not have/.test(x.message)));
-    } finally { rmSync(none.base, { recursive: true, force: true }); }
+    } finally { rmSync(none.base, { recursive: true, force: true, maxRetries: 20 }); }
   },
   "P1 a Git step that takes too long leaves no lock"(v) {
     v.git("config", "filter.slow.clean", "sleep 120; cat"); v.put(".gitattributes", "topics/slow.md filter=slow\n");
@@ -246,15 +248,16 @@ const cases = {
       const w = v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "x")).written.warnings;
       assert.equal(git("rev-list", "--count", "HEAD").trim(), "1");
       assert.ok(w.some((x) => x.rule === "git.commit" && /top folder/.test(x.message)), JSON.stringify(w));
-    } finally { rmSync(v.base, { recursive: true, force: true }); }
+    } finally { rmSync(v.base, { recursive: true, force: true, maxRetries: 20 }); }
   },
   "P2 no hook of the repository runs"(v) {
     const seen = join(v.base, "ran"), hook = join(v.base, "hook");
-    writeFileSync(hook, "#!/bin/sh\necho $0 >> " + seen + "\n"); chmodSync(hook, 0o755);
+    writeFileSync(hook, "#!/bin/sh\necho $0 >> '" + shellPath(seen) + "'\n"); chmodSync(hook, 0o755);
     for (const name of ["post-index-change", "pre-commit", "post-commit", "prepare-commit-msg", "commit-msg", "reference-transaction"]) { writeFileSync(join(v.root, ".git/hooks", name), readFileSync(hook)); chmodSync(join(v.root, ".git/hooks", name), 0o755); }
-    v.git("config", "core.fsmonitor", hook);
+    v.git("config", "core.fsmonitor", shellPath(hook));
     v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "x"));
     assert.equal(existsSync(seen) ? readFileSync(seen, "utf8") : "", "");
+    v.git("commit", "-q", "--allow-empty", "-m", "by hand"); assert.match(readFileSync(seen, "utf8"), /post-commit/, "the hooks of this test never run");
   },
   "P2 a file on this computer is not a source"(v) {
     for (const source of ["file:///etc/none.md", "FILE:/etc/none.md"]) {
@@ -319,7 +322,7 @@ const cases = {
         w.ok(["write", "topics/c.md", "--file", "-"], page("Topic", "C", "x"));
         assert.equal(w.read("index.md"), changed); assert.ok(existsSync(join(w.root, "runbooks.md")));
       }
-    } finally { rmSync(none.base, { recursive: true, force: true }); }
+    } finally { rmSync(none.base, { recursive: true, force: true, maxRetries: 20 }); }
   },
   "P1 a refused command commits nothing"(v) {
     v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "first"));
@@ -353,6 +356,53 @@ const cases = {
     assert.ok(v.head() !== head && !v.git("log", "-p", "--all").includes(secret), "the secret is in the history");
     v.git("cat-file", "-e", "HEAD:topics/z.md");
   },
+  "P0 a page that cannot be read during the check for secrets stays out of Git, and waits"(v) {
+    const secret = "ghp_" + "a1b2c3d4e5f6g7h8i9j0" + "a1b2c3d4e5f6g7h8", w = join(v.root, "topics/w.md"), notes = () => readdirSync(join(v.root, ".wiki/git")).filter((n) => n.endsWith(".ready"));
+    writeFileSync(join(v.root, ".git/index.lock"), ""); v.ok(["write", "topics/w.md", "--file", "-"], page("Topic", "W", "x")); rmSync(join(v.root, ".git/index.lock"));
+    v.put("topics/w.md", v.read("topics/w.md") + "\nGITHUB_TOKEN=" + secret + "\n"); hideFile(w);
+    // Git takes a.md first, and its filter lets everybody read w.md again: the check could not read it, and Git can.
+    v.git("config", "filter.free.clean", showLine(w) + "; cat"); writeFileSync(join(v.root, ".git/info/attributes"), "topics/a.md filter=free\n");
+    assert.deepEqual(v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "x")).written.warnings, []);
+    assert.ok(v.read("topics/w.md").includes(secret), "the filter of this test never ran");
+    assert.ok(!v.git("log", "-p", "--all").includes(secret), "the secret is in the history");
+    v.git("cat-file", "-e", "HEAD:topics/a.md"); assert.equal(notes().length, 1);
+    v.put("topics/w.md", page("Topic", "W", "clean")); v.ok(["write", "topics/b.md", "--file", "-"], page("Topic", "B", "x"));
+    assert.match(v.git("show", "HEAD:topics/w.md"), /\nclean\n/); assert.deepEqual([notes(), v.dirty()], [[], []]);
+  },
+  "P1 a page that cannot be read when its own change is committed says so, and waits"(v) {
+    const w = join(v.root, "topics/w.md"), text = page("Topic", "W", "one"); v.ok(["write", "topics/w.md", "--file", "-"], text);
+    if (windows) return; // Git calls the filter there too, but only chmod can hide the page from it
+    // Git compares the new text, which has the same length, and its filter hides the page before the program looks for secrets.
+    v.git("config", "filter.hide.clean", "if grep -q two '" + w + "'; then chmod 0 '" + w + "'; fi; cat"); writeFileSync(join(v.root, ".git/info/attributes"), "topics/w.md filter=hide\n");
+    const { warnings } = v.ok(["write", "topics/w.md", "--file", "-", "--expect", v.digest("topics/w.md")], text.replace("one", "two")).written; showFile(w);
+    assert.ok(warnings.some((x) => x.rule === "git.commit" && /cannot be read now/.test(x.message)), JSON.stringify(warnings));
+    v.git("config", "filter.hide.clean", "cat"); v.ok(["write", "topics/b.md", "--file", "-"], page("Topic", "B", "x"));
+    assert.match(v.git("show", "HEAD:topics/w.md"), /\ntwo\n/); assert.deepEqual(v.dirty(), []);
+  },
+  "P1 a note about a waiting change that cannot be read is not thrown away"(v) {
+    const dir = join(v.root, ".wiki/git"); writeFileSync(join(v.root, ".git/index.lock"), "");
+    v.ok(["write", "topics/w.md", "--file", "-"], page("Topic", "W", "x")); rmSync(join(v.root, ".git/index.lock"));
+    const note = join(dir, readdirSync(dir).find((n) => n.endsWith(".ready"))); hideFile(note);
+    v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "x")); assert.ok(existsSync(note), "the note is gone"); showFile(note);
+    v.ok(["write", "topics/b.md", "--file", "-"], page("Topic", "B", "x")); assert.deepEqual([existsSync(note), v.dirty()], [false, []]);
+  },
+  "P1 clean moves nothing while a page or a list that it needs is held by somebody"(v) {
+    v.put("topics/old.md", page("Topic", "Old", "x", "", "deprecated")); v.put("topics/live.md", page("Topic", "Live", "[old](old.md)"));
+    const file = join(v.root, "topics/live.md"), stays = (name) => {
+      const { moves } = v.ok(["clean", "--apply"]).clean;
+      assert.deepEqual([moves.map((m) => m.moved), existsSync(join(v.root, "topics/old.md"))], [[false], true], name); assert.ok(moves[0].blocked.includes("cannot be read: " + name), moves[0].blocked);
+    };
+    hideFile(file); stays("topics/live.md"); rmSync(file);
+    v.put("index.md", "[old](topics/old.md)\n"); hideFile(join(v.root, "index.md")); stays("index.md"); rmSync(join(v.root, "index.md"));
+    v.put("wiki.yaml", "rules: simple\n"); v.put("topics/live.md", "[[old]]\n"); hideFile(file); stays("topics/live.md"); rmSync(file);
+    assert.equal(v.ok(["clean", "--apply"]).clean.moves[0].moved, true);
+  },
+  "P1 inbox does not call a page free that it cannot read"(v) {
+    assert.equal(v.accept(v.suggest("topics/a.md", page("Topic", "A", "x")), "--owner").json.written.trust, "owner-reviewed");
+    v.suggest("topics/a.md", page("Topic", "A", "y")); hideFile(join(v.root, "topics/a.md"));
+    const [one] = v.ok(["inbox"]).suggestions; assert.equal(one.needs_owner, true); assert.match(one.problem, /topics\/a\.md cannot be read/);
+    hideFile(join(v.root, one.path)); assert.deepEqual(v.ok(["inbox"]).suggestions.map((s) => [s.digest, s.problem]), [["", "The file cannot be read"]]);
+  },
   "P0 a text that Git cannot take is kept in a copy before it goes"(v) {
     const copies = (w) => readdirSync(join(w.root, ".wiki/kept")).map((n) => w.read(".wiki/kept/" + n));
     v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "first"));
@@ -368,7 +418,7 @@ const cases = {
       rmSync(join(none.root, ".wiki/kept"), { recursive: true }); none.put(".wiki/kept", "x"); const now = none.read("topics/a.md");
       assert.equal(none.run(["write", "topics/a.md", "--file", "-", "--expect", none.digest("topics/a.md")], page("Topic", "A", "three")).json.ok, false);
       assert.equal(none.read("topics/a.md"), now);
-    } finally { rmSync(none.base, { recursive: true, force: true }); }
+    } finally { rmSync(none.base, { recursive: true, force: true, maxRetries: 20 }); }
   },
   "P0 a secret in a name stays out of Git"(v) {
     const secret = "ghp_" + "a1b2c3d4e5f6g7h8i9j0" + "a1b2c3d4e5f6g7h8";
@@ -447,6 +497,25 @@ const cases = {
     assert.ok(v.ok(["find", "take"]).result.matches[0].notes.some((n) => /could not merge/.test(n)));
     assert.equal(v.run(["write", "topics/m.md", "--file", "-"], v.read("topics/d.md").replace(/verified:.*\n/, "").replace("Decision", "Topic")).json.error?.code, "invalid");
   },
+  "P1 line ends of Windows stay as they are, and the page is read like any other"(v) {
+    const crlf = (text) => text.replaceAll("\n", "\r\n"), sum = (text) => "sha256:" + createHash("sha256").update(text).digest("hex");
+    const text = crlf(page("Topic", "C", "See [me](c.md).\n\n## Part\n\nwalnut"));
+    assert.equal(v.ok(["write", "topics/c.md", "--file", "-"], text).written.digest, sum(text)); assert.equal(v.read("topics/c.md"), text);
+    const seen = v.ok(["show", "topics/c.md"]).page; assert.deepEqual([seen.title, seen.digest], ["C", sum(text)]);
+    assert.equal(v.ok(["show", "topics/c.md", "--section", "part"]).page.markdown, "## Part\r\n\r\nwalnut\r\n");
+    const next = text.replace("walnut", "hazel"), done = v.accept(v.suggest("topics/c.md", next), "--owner").json.written; assert.equal(done.trust, "owner-reviewed");
+    assert.equal(v.ok(["show", "topics/c.md"]).page.trust, "owner-reviewed"); assert.match(v.read("topics/c.md"), /\r\nhazel\r\n$/);
+    assert.equal(v.run(["write", "topics/c.md", "--file", "-", "--expect", v.digest("topics/c.md")], text).json.error?.code, "owner");
+    v.put("topics/m.md", crlf(page("Topic", "M", "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x")));
+    assert.ok(v.run(["check"]).json.report.problems.some((p) => p.path === "topics/m.md" && p.rule === "git.conflict"));
+  },
+  "P1 a change of many pages goes into Git, also when the names are too long for one command"(v) {
+    const long = "a-name-that-makes-the-command-for-git-long-because-it-goes-on-and-on-and-on-until-it-is-over", n = 260;
+    for (let i = 0; i < n; i++) v.put("topics/" + long + "-" + i + ".md", page("Topic", "Old " + i, "x", "", "deprecated"));
+    const moves = v.ok(["clean", "--apply"]).clean; assert.deepEqual([moves.moves.filter((m) => m.moved).length, moves.warnings], [n, []]);
+    assert.deepEqual(v.dirty(), []); assert.equal(v.git("ls-files", "--", "archive").trim().split("\n").length, n);
+    assert.match(v.git("log", "-1", "--format=%B"), /^wiki: clean\n\nBy: /);
+  },
   "patterns lists live pages, and match reads a relative gitdir"(v) {
     v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "x", 'applies_to: ["real:src/**"]\n'));
     v.put("topics/old.md", page("Topic", "Old", "x", 'applies_to: ["real:x"]\n', "deprecated"));
@@ -455,10 +524,17 @@ const cases = {
     const git = (...a) => execFileSync("git", ["-C", repo, "-c", "user.name=e", "-c", "user.email=e@example.com", ...a], { stdio: "pipe" });
     mkdirSync(join(repo, "src"), { recursive: true }); git("init", "-q"); git("remote", "add", "origin", "https://github.com/o/real.git"); git("commit", "-q", "--allow-empty", "-m", "x");
     git("worktree", "add", "-q", tree);
+    rmSync(join(tree, ".git")); // Git for Windows hides it, and Node does not write over a hidden file
     writeFileSync(join(tree, ".git"), "gitdir: ../../folder/.git/worktrees/tree\n");
     mkdirSync(join(tree, "src")); writeFileSync(join(tree, "src/a.ts"), "1");
     assert.equal(v.run(["match", join(tree, "src/a.ts")]).text, "A (topics/a.md)\n");
     assert.deepEqual(v.ok(["patterns"]).pages, [{ path: "topics/a.md", title: "A", applies_to: ["real:src/**"] }]);
+  },
+  "match finds a repository whose folder ends in a backslash"(v) {
+    if (windows) return; // there it separates two folders
+    v.ok(["write", "topics/a.md", "--file", "-"], page("Topic", "A", "x", 'applies_to: ["real:src/**"]\n'));
+    const repo = join(v.base, "odd\\"); mkdirSync(join(repo, "src"), { recursive: true }); execFileSync("git", ["-C", repo, "init", "-q"]); execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/o/real.git"]);
+    assert.equal(v.run(["match", join(repo, "src/a.ts")]).text, "A (topics/a.md)\n");
   },
 };
 
@@ -467,6 +543,6 @@ for (const [name, check] of Object.entries(cases)) {
   const v = new Vault();
   try { check(v); console.log("ok " + name); }
   catch (e) { failed++; console.log("FAILED " + name + "\n    " + String(e.message).split("\n").slice(0, 12).join("\n    ").slice(0, 700)); }
-  finally { rmSync(v.base, { recursive: true, force: true }); }
+  finally { rmSync(v.base, { recursive: true, force: true, maxRetries: 20 }); }
 }
 process.exitCode = failed ? 1 : 0;

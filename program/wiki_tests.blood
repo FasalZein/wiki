@@ -274,7 +274,7 @@ fn waits_as(p: Place, path: str) -> str needs { std.sys.Fs } { digest(std.bytes.
 fn read_or_none(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
 
 /// Fills a vault with a page and a suggestion for it, and returns the inbox path.
-fn vault_with_suggestion(p: Place) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError, BadIndex } {
+fn vault_with_suggestion(p: Place) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError, BadIndex } {
     std.sys.Fs.make_dir_all("${p.root}/projects")?
     std.sys.Fs.make_dir_all("/idx")?
     let live = write_page(p, "topics/one.md", small("Topic", "One", "old text"), "")?
@@ -287,7 +287,7 @@ fn body_at(path: str) -> str needs { std.sys.Fs } {
 
 /// Cuts the power at a random step of one command. Afterwards the page has the old text or the new
 /// text, the suggestion is still there or its text is, and the same command can finish the job.
-fn survives_a_cut(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sim.Disk } fails { Failure, std.sys.IoError, BadIndex } {
+fn survives_a_cut(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sim.Disk } fails { Failure, std.sys.IoError, BadIndex } {
     let p = Place { root: "/vault", index: "/idx/x.idx" }
     // With a repository the command also keeps its notes for Git. Git itself does not run here.
     if t.pick(2) == 0 { std.sys.Fs.make_dir_all("/vault/.git")? }
@@ -324,7 +324,7 @@ fn survives_a_cut(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, st
 
 test "a cut in any step of write, accept or reject loses and breaks nothing" {
     verify.property(name: "survives_a_cut", seed: 17, trials: 600) { mut t =>
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty } {
             let done: Option<bool> = try survives_a_cut(mut t)
             done ?? false
         }
@@ -332,18 +332,18 @@ test "a cut in any step of write, accept or reject loses and breaks nothing" {
 }
 
 /// Runs a step and keeps only the refusal code; other failures end the test.
-fn try_write(p: Place, path: str, text: str, expect: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, BadIndex } {
+fn try_write(p: Place, path: str, text: str, expect: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, BadIndex } {
     try { let _ = write_page(p, path, text, expect)?; "ok" } catch { Failure { code, .. } => code.clone(), _ => ? }
 }
-fn try_accept(p: Place, path: str, owner: bool, by: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, BadIndex } {
+fn try_accept(p: Place, path: str, owner: bool, by: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, BadIndex } {
     try { let _ = accept(p, path, waits_as(p, path), Approval { owner, by: by.clone() })?; "ok" } catch { Failure { code, .. } => code.clone(), _ => ? }
 }
-fn try_suggest(p: Place, path: str, text: str, expect: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, BadIndex } {
+fn try_suggest(p: Place, path: str, text: str, expect: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, BadIndex } {
     try { let _ = suggest(p, path, text, expect)?; "ok" } catch { Failure { code, .. } => code.clone(), _ => ? }
 }
 
 test "only accept with owner approves a decision or changes an approved page" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty } {
         let p = Place { root: "/vault", index: "/idx/x.idx" }
         std.sys.Fs.make_dir_all("/vault/projects")?
         std.sys.Fs.make_dir_all("/idx")?
@@ -376,7 +376,7 @@ test "only accept with owner approves a decision or changes an approved page" {
 }
 
 test "a page that changed under a writer or a suggestion is a conflict" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty } {
         let p = Place { root: "/vault", index: "/idx/x.idx" }
         let waits = vault_with_suggestion(p)?
         let old = digest(std.bytes.of_str(read_or_none("/vault/topics/one.md")))

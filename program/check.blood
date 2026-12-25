@@ -135,7 +135,7 @@ fn makes_list(root: str, path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// The rules that need the vault: links and sources that lead nowhere, and the link to the hub.
-pub fn check_targets(root: str, path: str, at: str, page: Page, shape: Outline, strict: bool, mut history: History) -> Vec<Problem> needs { std.sys.Fs, std.sys.Process } {
+pub fn check_targets(root: str, path: str, at: str, page: Page, shape: Outline, strict: bool, mut history: History) -> Vec<Problem> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let out: Vec<Problem> = []
     let hub = "projects/${project_of(at)}/${project_of(at)}.md"
     let to_hub = at == hub || !(area_of(at) is .Project)
@@ -206,12 +206,13 @@ fn changed_since(repo: str, pattern: str, since: str) -> Option<bool> needs { st
 /// Reads and checks the whole vault. It uses the index only for the generated files.
 /// `repos` maps repository names to checkouts, for the pages with `applies_to`.
 pub fn check(root: str, x: Index, strict: bool, repos: Map<str, str>, now: i64) -> CheckReport
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let found = scan(root)?
     let out = std.mem.take(mut found.problems)
     let live: Vec<Live> = []
     let linked: Set<str> = Set.new()
     let archived: u64 = 0
+    let crlf = false
     let history = History.new()
     for f in found.pages {
         let bytes: Vec<u8> = []
@@ -220,6 +221,7 @@ pub fn check(root: str, x: Index, strict: bool, repos: Map<str, str>, now: i64) 
             .Err(e) => { out.push(broken(f.path, "path.unreadable", "${e.kind}")); continue }
         }
         let .Ok(text) = try std.text.from_utf8(bytes) else { out.push(broken(f.path, "page.utf8", "Page is not valid UTF-8")); continue }
+        if text.contains("\r\n") { crlf = true }
         for p in check_secrets(f.path, text) { out.push(p.clone()) }
         for p in check_merge(f.path, text) { out.push(p.clone()) }
         let area = area_of(f.path)
@@ -286,6 +288,7 @@ pub fn check(root: str, x: Index, strict: bool, repos: Map<str, str>, now: i64) 
             }
         }
     }
+    if crlf && has_git(root) { for w in line_end_warning(root) { out.push(w.clone()) } }
     for f in stale_files(root, found.dirs, x.docs) { out.push(warning(f, "index.stale", "This list is missing or old. \"index\" writes it again, and so does every change")) }
     for f in listed_in_git(root, found.dirs, x.docs) { out.push(warning(f, "index.tracked", "Git keeps this list, so two people who add pages get a merge conflict. Run: git rm --cached $f, and add it to .gitignore")) }
     for f in handmade_files(root, found.dirs, x.docs) { out.push(warning(f, "index.handmade", HANDMADE)) }

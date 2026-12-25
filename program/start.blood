@@ -30,49 +30,87 @@ fn ignore_lines(root: str, have: str) -> Vec<str> needs { std.sys.Fs } fails { s
     out
 }
 
+const ATTRIBUTES: str = "# Git leaves the line ends of pages alone, so a page has the same digest on every computer.\n*.md -text\n"
+
+/// Whether `init` writes `.gitattributes`. A file that somebody wrote stays as it is, and so does a wiki whose
+/// pages are in Git already. Then a warning names the line that they need.
+fn may_add_attributes(root: str, mut after: After) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let there = !(inspect(root, ".gitattributes") is .Missing)
+    // An earlier call that crashed can have written it.
+    let have: Option<Option<str>> = try current(root, ".gitattributes")
+    if (have ?? .None) == .Some(ATTRIBUTES) { return true }
+    // Without Git there are no pages in it.
+    let .Ok(done) = try run_git(root, local_vars(), ["ls-files", "-z"]) else { return !there }
+    // When Git cannot say it, there can be pages.
+    let pages = has_git(root) && !succeeded(done)
+    for f in done.stdout.split("\0") { if f.ends_with(".md") { pages = true } }
+    if !there && !pages { return true }
+    let other = if pages { line_end_warning(root) } else { [] }
+    for w in other { after.warnings.push(w.clone()) }
+    if other.is_empty() && !keeps_line_ends(root) {
+        after.warnings.push(warning(".gitattributes", "git.line_ends", "Git on another computer can give the pages other line ends, and then their approvals do not count there. Add this as the last line of .gitattributes, and commit it: *.md -text"))
+    }
+    false
+}
+
+/// True when the rules in `.gitattributes` give a page the same line ends on every computer.
+fn keeps_line_ends(root: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let ask: Vec<str> = ["check-attr", "-z", "text", "eol", "--", "page.md", "topics/page.md", "projects/name/name.md", "personal/page.md", "sources/page.md"]
+    let .Ok(done) = try run_git(root, local_vars(), ask) else { return false }
+    // Path, name of the rule and its value, one after the other, first "text" and then "eol" of each path.
+    let said = done.stdout.split("\0")
+    if !succeeded(done) || said.len() < 30 { return false }
+    for i in 0..5 { if said[i * 6 + 2] != "unset" && said[i * 6 + 5] != "lf" { return false } }
+    true
+}
+
 /// Makes the Git repository of a new wiki. Returns a warning when changes will not go into Git.
-fn start_git(root: str) -> str needs { std.sys.Fs, std.sys.Process } {
+fn start_git(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if has_git(root) { return "" }
-    let around = try run_limited(git_in(root, local_vars(), ["rev-parse", "--show-toplevel"]))
+    let around = try run_git(root, local_vars(), ["rev-parse", "--show-toplevel"])
     let .Ok(outer) = around else { return "Git is not installed, so nothing keeps the old texts. Install Git and run \"git init\" in the folder" }
     if succeeded(outer) { return "The folder lies inside another Git repository, ${outer.stdout.trim()}, so the program commits nothing. A wiki needs a repository of its own" }
-    match (try run_limited(git_in(root, local_vars(), ["init", "-q"]))) {
+    match (try run_git(root, local_vars(), ["init", "-q"])) {
         .Ok(done) => if succeeded(done) { "" } else { "git init failed: ${short_error(done.stderr)}" },
         .Err(_) => "git init did not run",
     }
 }
 
-/// Makes a folder a wiki: the settings file, the ignore lines, a Git repository and the first lists. Files that
+/// Makes a folder a wiki: the settings file, the ignore lines, the rule for line ends, a Git repository and the first lists. Files that
 /// are there stay as they are.
-pub fn init(p: Place) -> Started needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError } {
+pub fn init(p: Place) -> Started needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
     if !(inspect(p.root, SETTINGS) is .Missing) { fail refuse("exists", "There is already a wiki in ${p.root}. Its rules are in $SETTINGS") }
     let after = After.new()
     let why = start_git(p.root)
     if !why.is_empty() { after.warnings.push(warning("", "git.none", why)) }
-    let out = Started { vault: p.root.clone(), rules: if p.strict { "strict" } else { "simple" }, created: [], git: why.is_empty(), export: "export WIKI_VAULT=${shell_word(p.root)}", generated: [], warnings: [] }
+    let out = Started { vault: p.root.clone(), rules: if p.strict { "strict" } else { "simple" }, created: [], git: why.is_empty(), export: vault_line(p.root), generated: [], warnings: [] }
     for dir in ["projects", "topics", "personal", "sources", "inbox", "archive"] {
         let other = other_spelling(p.root, dir)
         if !other.is_empty() { after.warnings.push(warning(other, "path.case", "The program uses the folder \"$dir\", and this computer takes \"$other\" for the same. Rename it to \"$dir\", or to another name")) }
     }
-    let t = store_start(p, mut out, mut after)?
+    let rules = may_add_attributes(p.root, mut after)
+    let t = store_start(p, rules, mut out, mut after)?
     if out.git { finish(p, t, mut after) }
     out.generated = after.generated.clone()
     out.warnings = after.warnings.clone()
     out
 }
 
-fn store_start(p: Place, mut out: Started, mut after: After) -> Ticket needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError } {
+fn store_start(p: Place, rules: bool, mut out: Started, mut after: After) -> Ticket needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError } {
     let lock = take_lock(p.root, "write.lock", WAIT_S)?
     defer std.sys.Fs.close_quiet(move lock)
     if !(inspect(p.root, SETTINGS) is .Missing) { fail refuse("exists", "There is already a wiki in ${p.root}") }
     let ignored = current(p.root, ".gitignore")? ?? ""
     let more = ignore_lines(p.root, ignored)?
-    let t = begin(p.root, "start the wiki", p.by, [SETTINGS.clone(), ".gitignore"])
+    let paths: Vec<str> = [SETTINGS.clone(), ".gitignore"]
+    if rules { paths.push(".gitattributes") }
+    let t = begin(p.root, "start the wiki", p.by, paths)
     if !more.is_empty() {
         let gap = if ignored.is_empty() || ignored.ends_with("\n") { "" } else { "\n" }
         save(p.root, ".gitignore", "$ignored${gap}# Each copy of the wiki makes these files itself.\n${std.text.join(more, "\n")}\n")?
         out.created.push(".gitignore")
     }
+    if rules { save(p.root, ".gitattributes", ATTRIBUTES)?; out.created.push(".gitattributes") }
     // The settings come last: a crash before them leaves a folder that `init` can still start.
     save(p.root, SETTINGS, settings_text(p.strict))?
     out.created.push(SETTINGS.clone())
@@ -187,7 +225,7 @@ fn runbook_parts() -> Vec<str> {
 }
 
 /// Makes a page from a title and stores it like every other page.
-pub fn new_page(p: Place, n: NewPage) -> Written needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Failure, std.sys.IoError } {
+pub fn new_page(p: Place, n: NewPage) -> Written needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Failure, std.sys.IoError } {
     let (path, text) = draft_page(p, n, stamp_now(std.sys.Clock.wall().ns))?
     if split_note(n.body) is .Some(_) { fail refuse("usage", "The text already has a header. Store it with: write PATH --file FILE") }
     write_page(p, path, text, "")?

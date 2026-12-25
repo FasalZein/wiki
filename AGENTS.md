@@ -5,6 +5,7 @@
 - Before you report a change to the program, run in `program/`:
   `blood check`, `blood lint`, `blood test --timeout=100`, `blood build wiki.main -o /tmp/wiki`,
   then `node test/NAME.mjs /tmp/wiki` for `start`, `safety`, `everyday`, `places` and `secrets`.
+- What differs on Windows is in `program/system.blood`. The workflow `windows.yml` builds and tests there; `test/windows.mjs` runs only there.
 - When you change `pi-pointer/`, `skills/` or `examples/`, run the tests in `pi-pointer/README.md`.
 - Test only in temporary vaults, with `HOME` set to a temporary folder. Never touch a real wiki.
 - Never print the value of a secret, also not from a test or a log. Name it, or give the file and line.

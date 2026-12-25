@@ -188,4 +188,4 @@ try {
   ok(run(["clean", "--apply"]));
   assert.equal(left(), 0);
   step("clean removes " + before + " temporary files of killed writers");
-} finally { rmSync(base, { recursive: true, force: true }); }
+} finally { rmSync(base, { recursive: true, force: true, maxRetries: 20 }); }

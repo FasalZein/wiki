@@ -9,6 +9,10 @@ cd "$(dirname "$0")"
 here=$PWD
 [ -z "$(git status --porcelain)" ] || { echo "Commit first: the download holds only what is in Git." >&2; exit 1; }
 
+# Without this program the search for private paths would find nothing.
+command -v strings >/dev/null || { echo "The program strings is missing." >&2; exit 1; }
+[ "${1:-}" = linux ] || [ "$(uname -s)" = Darwin ] || { echo "Outside a Mac, use: ./release.sh linux" >&2; exit 1; }
+
 work=$(mktemp -d /tmp/wiki-release.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/src" "$here/dist"
@@ -18,7 +22,9 @@ version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' "$work/src/program/package.blood
 # pack PROGRAM SYSTEM [NOTICE]: the download holds the program and everything in Git, so every link in the texts works.
 pack() {
   name=wiki-$version-$2
-  if strings -a "$1" | grep -E '/(Users|home)/'; then echo "The program holds a path of this computer." >&2; exit 1; fi
+  strings -a "$1" > "$work/strings"
+  [ -s "$work/strings" ] || { echo "The program strings does not work." >&2; exit 1; }
+  if grep -E '/(Users|home)/' "$work/strings"; then echo "The program holds a path of this computer." >&2; exit 1; fi
   mkdir "$work/$name"
   git -C "$here" archive HEAD | tar -x -C "$work/$name"
   cp "$1" "$work/$name/wiki"
@@ -36,6 +42,12 @@ pack() {
 }
 
 if [ "${1:-}" = linux ]; then
+  # The checksums of blood-0.0.23-linux-arm64.tar.gz and blood-0.0.23-linux-x86_64.tar.gz, from SHA256SUMS.txt of that release.
+  case $(shasum -a 256 < "$BLOOD_LINUX") in
+    d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e\ *) ;;
+    22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a\ *) ;;
+    *) echo "The Linux compiler has another checksum than Blood 0.0.23." >&2; exit 1 ;;
+  esac
   mkdir "$work/blood" "$work/out"
   tar -xzf "$BLOOD_LINUX" -C "$work/blood"
   docker build -q -t wiki-release-build - <<'EOF'

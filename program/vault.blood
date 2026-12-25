@@ -68,6 +68,8 @@ pub fn path_fault(path: str) -> str {
         if part.starts_with(".") || skipped(low) { return "The wiki does not look into \"$part\"" }
     }
     for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == '\\' { return "The path has a backslash or a control character" } }
+    let fault = system_fault(path)
+    if !fault.is_empty() { return fault }
     if !path.ends_with(".md") { return "The file name must end with .md" }
     if is_generated(std.text.ascii_lower_str(path)) { return "This name is taken by the generated files" }
     ""

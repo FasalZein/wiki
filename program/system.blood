@@ -1,0 +1,227 @@
+namespace wiki
+
+// What differs between Windows and the other systems. The rest of the program asks here and has no branch of its own.
+
+/// The kinds of system, so that a test can ask for the rules of the other one.
+fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// A path with "/" between its parts. On Windows "\" separates too; elsewhere it is a letter like any other.
+pub fn slashes(path: str) -> str { if on_windows() { path.replace("\\", "/") } else { path.clone() } }
+
+/// A path outside the wiki as this system writes it.
+pub fn native(path: str) -> str { if on_windows() { path.replace("/", "\\") } else { path.clone() } }
+
+/// Whether a path outside the wiki starts at the top of a drive. The plain functions of `std.path` know only "/".
+pub fn is_full(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+/// The folder that holds a path outside the wiki; fails at the top.
+pub fn folder_above(path: str) -> str fails { std.NotFound } { std.path.parent_in(std.path.host_flavor(), path)? }
+
+/// The full path of a folder, without the prefix "\\?\" that Windows takes literally. The program adds "/" and a page path to it.
+pub fn full_folder(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.resolve(dir)?
+    if on_windows() { plain_prefix(full) } else { full }
+}
+
+fn plain_prefix(full: str) -> str {
+    if full.starts_with("\\\\?\\UNC\\") { return "\\\\${full[8..]}" }
+    if full.starts_with("\\\\?\\") && full.len() > 5 && full.byte(5) == ':' { return full[4..].clone() }
+    full.clone()
+}
+
+/// The home folder. Windows calls it USERPROFILE.
+pub fn home() -> str needs { std.sys.Env } { first_set(if on_windows() { ["HOME", "USERPROFILE"] } else { ["HOME"] }) }
+
+/// The name of the user's account. Windows calls it USERNAME.
+pub fn user_name() -> str needs { std.sys.Env } { first_set(if on_windows() { ["USER", "USERNAME"] } else { ["USER"] }) }
+
+fn first_set(names: Vec<str>) -> str needs { std.sys.Env } {
+    for n in names { if std.sys.Env.var(n) is .Some(v) { if !v.is_empty() { return v } } }
+    ""
+}
+
+/// Names that Windows keeps for devices, with any ending: a text written to "nul.md" can be gone.
+const DEVICES: [str; 7] = ["con", "prn", "aux", "nul", "conin$", "conout$", "clock$"]
+/// The same with a number behind them, such as "com1".
+const PORTS: [str; 2] = ["com", "lpt"]
+const PORT_NUMBERS: [str; 13] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+
+/// Why Windows cannot hold a file of this name; empty when it can.
+pub fn windows_fault(part: str) -> str {
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return "Windows does not allow the sign \"${part[i..i + 1]}\" in a name" }
+    }
+    if part.ends_with(".") || part.ends_with(" ") { return "Windows drops a dot or a blank at the end of \"$part\"" }
+    let stem = std.text.ascii_lower_str(part.split(".")[0].trim())
+    let taken = false
+    for d in DEVICES { if stem == d { taken = true } }
+    for p in PORTS { for n in PORT_NUMBERS { if stem == "$p$n" { taken = true } } }
+    if taken { "Windows keeps the name \"$part\" for a device" } else { "" }
+}
+
+/// Why this system cannot hold a file at a path of the wiki; empty when it can.
+pub fn system_fault(path: str) -> str {
+    if on_windows() { for part in path.split("/") { let why = windows_fault(part); if !why.is_empty() { return why } } }
+    ""
+}
+
+/// The line that lets every later command find the wiki, for the shell that people have here.
+pub fn vault_line(root: str) -> str { if on_windows() { "setx WIKI_VAULT ${powershell_word(root)}" } else { "export WIKI_VAULT=${shell_word(root)}" } }
+
+/// What to do with that line.
+pub fn vault_line_help() -> str {
+    if on_windows() { "Tell Windows where it is. Run this line in PowerShell once, and open a new window:" }
+    else { "Tell your shell where it is. Put this line into ~/.zshrc or ~/.bashrc, and open a new terminal:" }
+}
+
+/// The signs that end a text in quotes in PowerShell. Two of them stand for one.
+const QUOTES: [str; 5] = ["'", "‘", "’", "‚", "‛"]
+
+/// A path for PowerShell, in quotes when it needs them. Without quotes cmd.exe reads it the same way.
+fn powershell_word(s: str) -> str {
+    let plain = true
+    for i in 0..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '\\' || c == '/' || c == ':' || c == '.' || c == '_' || c == '-') { plain = false }
+    }
+    if plain { return s.clone() }
+    let out = s.clone()
+    for q in QUOTES { out = out.replace(q, "$q$q") }
+    "'$out'"
+}
+
+/// The most bytes of paths that go into one command. Windows takes 32,767 characters for all arguments.
+pub fn room() -> u64 { if on_windows() { 20_000 } else { std.u64.MAX } }
+
+/// A place for hooks that holds none.
+pub fn no_hooks() -> str { if on_windows() { "NUL" } else { "/dev/null" } }
+
+// A Git process on Windows. Two things differ there:
+// - A child ends together with the program that started it. A Git that ends in the middle leaves its lock
+//   file, and then no later commit works. So a second process of this program stands between the two. It
+//   lives on when the first is killed, and Git comes to its end as on the other systems.
+// - There is no signal that asks a process to stop. Ctrl+C does, and Git removes its lock files on it. It
+//   goes to a console, so the process in between joins the hidden console of Git for that moment.
+
+/// The first argument of the process in between.
+pub const GIT_KEEPER: str = "--run-git"
+/// Its exit status when Git took too long.
+const TOO_LONG: u8 = 124
+
+@target(os: "windows")
+priv shareable extern service Console {
+    fn attach(pid: u32) -> i32 = "AttachConsole";
+    fn free() -> i32 = "FreeConsole";
+    fn handler(handler: std.Option<std.ffi.CFn<fn(u32) -> i32>>, add: i32) -> i32 = "SetConsoleCtrlHandler";
+    fn event(kind: u32, group: u32) -> i32 = "GenerateConsoleCtrlEvent";
+}
+
+/// Presses Ctrl+C in the console of a process, so that it can clean up.
+fn press_ctrl_c(pid: u64) needs { Console } {
+    let _ = Console.free()
+    if Console.attach(pid.to_u32()) == 0 { return }
+    // This process must not end on its own signal.
+    let _ = Console.handler(.None, 1)
+    let _ = Console.event(0, 0)
+}
+
+/// The Git commands that this program uses, and every option that it gives them.
+const GIT_STEPS: [str; 8] = ["check-attr", "commit", "init", "ls-files", "ls-tree", "rev-parse", "status", "update-index"]
+const GIT_OPTIONS: [str; 16] = ["-q", "-z", "-r", "--add", "--remove", "--only", "--eol", "--name-only", "--porcelain=v1", "--no-renames", "--untracked-files=all",
+    "--local-env-vars", "--is-inside-work-tree", "--show-prefix", "--show-toplevel", "--pathspec-file-nul"]
+
+/// True for a Git command as this program writes it. Git can start other programs, for example through an alias
+/// or an editor, so the process in between takes nothing else from its caller.
+fn own_git(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    if args.len() > 2 && args[0] == "-c" && args[1] == "commit.gpgSign=false" { i = 2 }
+    if i == args.len() { return false }
+    let name = args[i].clone()
+    let known = false
+    for s in GIT_STEPS { if s == name { known = true } }
+    if !known || (i > 0 && name != "commit") { return false }
+    i += 1
+    // Without a message Git starts an editor.
+    let complete = name != "commit"
+    while i < args.len() {
+        let a = args[i].clone()
+        // Behind "--" there are only paths.
+        if a == "--" { break }
+        i += 1
+        if name == "commit" && (a == "-m" || a == "-F") { complete = true; i += 1; continue }
+        if name == "commit" && a.starts_with("--pathspec-from-file=") { continue }
+        if name == "check-attr" && (a == "text" || a == "eol") { continue }
+        if name == "ls-tree" && !a.starts_with("-") { continue }
+        let fits = false
+        for o in GIT_OPTIONS { if o == a { fits = true } }
+        if !fits { return false }
+    }
+    complete
+}
+
+/// Runs a Git command in the vault for a limited time, and on Windows through the process in between.
+/// `unset` are the variables that Git must not see.
+pub fn run_git(root: str, unset: Vec<str>, args: Vec<str>) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if !own_git(args) { fail std.sys.IoError { path: "git", kind: .NotFound } }
+    let cmd = git_in(root, unset, args)
+    if !on_windows() { return run_here(cmd) { pid => let _: Option<()> = try std.sys.Process.kill(pid, std.os.SIGTERM) }? }
+    let own = std.sys.command(std.sys.Process.self_path()?)
+    own.args = [GIT_KEEPER.clone(), root.clone()]
+    for a in args { own.args.push(a.clone()) }
+    own.env = cmd.env.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.detached = true
+    let child = std.sys.spawn_io(own, options)?
+    let ended = (try child.wait_within(GIT_WAIT_NS + 2 * GIT_STOP_NS)).ok() ?? .None
+    if ended is .None {
+        std.sys.IoChild.abort(move child)
+        fail std.sys.IoError { path: "git", kind: .TimedOut }
+    }
+    let done = std.sys.IoChild.close(move child)?
+    if done.status == (std.sys.Exit.Code { code: TOO_LONG }) { fail std.sys.IoError { path: "git", kind: .TimedOut } }
+    if done.status == (std.sys.Exit.Code { code: TOO_LONG + 1 }) { fail std.sys.IoError { path: "git", kind: .NotFound } }
+    done
+}
+
+/// The work of the process in between: runs Git in the folder and with the arguments that it got, and passes on
+/// what Git said. It starts nothing else, whoever calls it.
+pub fn keep_git(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, Console } {
+    let args = argv[2..].to_vec()
+    if !own_git(args) { return TOO_LONG + 1 }
+    // The start as a process of its own switched Ctrl+C off, and Git would inherit that.
+    let _ = Console.handler(.None, 0)
+    let done = (run_here(git_in(argv[1], local_vars(), args)) { pid => press_ctrl_c(pid) }) catch { e => return if e.kind is .TimedOut { TOO_LONG } else { TOO_LONG + 1 } }
+    let _: Option<()> = try std.sys.Stdio.write_out(done.stdout)
+    let _: Option<()> = try std.sys.Stdio.write_err_bytes(done.stderr)
+    match done.status { .Code { code } => if code >= TOO_LONG { 1 } else { code }, _ => 1 }
+}
+
+/// The variables for a command without those in `unset` and with those in `set`. `.None` when a value is no
+/// valid text, which cannot be passed on this way. On Windows such a variable is left out, because nothing there
+/// passes it on.
+fn variables(unset: Vec<str>, set: Vec<(str, str)>) -> Option<Vec<str>> needs { std.sys.Env } {
+    let all = std.sys.Env.snapshot()
+    for name in unset { all = all.unset(name) }
+    for s in set { all = all.set(s.0, s.1) ?? return .None }
+    let out: Vec<str> = []
+    for e in all.entries_bytes() {
+        let .Ok(name) = try e.key.to_str() else { if on_windows() { continue }; return .None }
+        let .Ok(value) = try e.value.to_str() else { if on_windows() { continue }; return .None }
+        out.push("$name=$value")
+    }
+    .Some(out)
+}
+
+/// A command that does not see the variables in `unset`.
+pub fn command_without(program: str, unset: Vec<str>, set: Vec<(str, str)>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(program)
+    if variables(unset, set) is .Some(all) { cmd.env = .Some(all); return cmd }
+    // Bytes that are no text go through untouched when the command inherits them.
+    cmd = std.sys.command("/usr/bin/env")
+    for v in unset { cmd.args.push("-u"); cmd.args.push(v.clone()) }
+    for s in set { cmd.args.push("${s.0}=${s.1}") }
+    cmd.args.push(program.clone())
+    cmd
+}

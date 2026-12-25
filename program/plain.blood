@@ -77,5 +77,5 @@ pub fn plain_cleaned(c: Cleaned) -> str {
 }
 
 pub fn plain_started(s: Started) -> str {
-    "${s.vault} is a wiki now, with the ${s.rules} rules.\n${plain_problems(s.warnings)}\nTell your shell where it is. Put this line into ~/.zshrc or ~/.bashrc, and open a new terminal:\n\n    ${s.export}\n\nThen make a page:\n\n    wiki new \"My first page\" --about \"What it tells\" --text \"The text\"\n"
+    "${s.vault} is a wiki now, with the ${s.rules} rules.\n${plain_problems(s.warnings)}\n${vault_line_help()}\n\n    ${s.export}\n\nThen make a page:\n\n    wiki new \"My first page\" --about \"What it tells\" --text \"The text\"\n"
 }

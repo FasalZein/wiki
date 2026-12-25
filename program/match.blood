@@ -71,7 +71,8 @@ fn git_home(root: str) -> str needs { std.sys.Fs } {
     if !text.starts_with("gitdir: ") { return "$root/.git" }
     let dir = text[8..].trim()
     // Git can write the path relative to the folder of the `.git` file.
-    if !dir.starts_with("/") { dir = std.path.normalize("$root/$dir") }
+    if !is_full(dir) { dir = std.path.normalize_in(std.path.host_flavor(), "$root/$dir") }
+    dir = slashes(dir)
     let .Some(at) = (try dir.find("/.git/worktrees/")).ok() else { return dir }
     "${dir[0..at]}/.git"
 }
@@ -86,12 +87,12 @@ fn repo_name(root: str) -> str needs { std.sys.Fs } {
         let l = line.trim()
         if l.starts_with("[") { origin = l == "[remote \"origin\"]"; continue }
         if origin && l.starts_with("url") {
-            let last = base_name(l)
+            let last = base_name(slashes(l))
             if last.ends_with(".git") { last = last[0..last.len() - 4].clone() }
             if !last.is_empty() { return last }
         }
     }
-    if home.ends_with("/.git") { base_name(home[0..home.len() - 5].clone()) } else { base_name(root) }
+    if home.ends_with("/.git") { base_name(home[0..home.len() - 5].clone()) } else { base_name(slashes(root)) }
 }
 
 /// Understands `repository:path` and a file path. `.None` for a file outside every Git repository.
@@ -102,11 +103,11 @@ pub fn repo_file(arg: str) -> Option<RepoPath> needs { std.sys.Fs } {
     let .Ok(full) = try std.path.resolve(arg) else { return .None }
     let dir = full.clone()
     loop {
-        let .Ok(up) = try std.path.parent(dir) else { return .None }
+        let .Ok(up) = try folder_above(dir) else { return .None }
         if up.is_empty() || up == dir { return .None }
         dir = up
         if (try std.sys.Fs.exists("$dir/.git")).ok() ?? false {
-            return .Some(RepoPath { repo: repo_name(dir), path: full[dir.len() + 1..].clone() })
+            return .Some(RepoPath { repo: repo_name(dir), path: slashes(full[if slashes(dir).ends_with("/") { dir.len() } else { dir.len() + 1 }..].clone()) })
         }
         if dir == "/" { return .None }
     }

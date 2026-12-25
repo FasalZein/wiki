@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import assert from "node:assert/strict";
+import { windows } from "./system.mjs";
 
 const program = resolve(process.argv[2] ?? "");
 
@@ -22,13 +23,25 @@ class Home {
   git(root, ...args) { return execFileSync("git", ["-C", join(this.dir, root), ...args], { encoding: "utf8", stdio: "pipe", env: { PATH: process.env.PATH, HOME: this.dir } }); }
   put(path, text) { mkdirSync(dirname(join(this.dir, path)), { recursive: true }); writeFileSync(join(this.dir, path), text); }
   read(path) { return readFileSync(join(this.dir, path), "utf8"); }
+  clone(from, to, ...set) { execFileSync("git", ["clone", "-q", ...set.flatMap((s) => ["-c", s]), join(this.dir, from), join(this.dir, to)], { stdio: "pipe", env: { PATH: process.env.PATH, HOME: this.dir } }); }
+  decision(title) { return "---\ntype: Decision\ntitle: " + title + "\ndescription: About it\nstatus: stable\nsources:\n  - resource: https://example.com\ngenerated: { by: agent/x, at: 2026-12-25T00:00:00Z }\n---\nWe do it.\n"; }
+  seen(root, path) { const { page } = this.ok(root, ["show", path]); return [page.digest, page.trust]; }
+  /** Accepts what waits, as the owner. */
+  accept(root, path) { const { written } = this.ok(root, ["accept", path, "--owner", "--expect", this.seen(root, path)[0]]); assert.equal(written.trust, "owner-reviewed"); return written; }
+  /** Makes a page that the owner approves, without a warning, and returns its digest. */
+  approve(root, title) {
+    const { written } = this.ok(root, ["suggest", "topics/" + title.toLowerCase().replaceAll(" ", "-") + ".md", "--file", "-"], this.decision(title));
+    const done = this.accept(root, written.path); assert.deepEqual(done.warnings, []); return done.digest;
+  }
+  /** The rules that check finds broken, without those about links and lists. */
+  rules(root) { return this.ok(root, ["check"]).report.problems.map((p) => p.rule).filter((r) => r !== "link.orphan" && r !== "index.stale" && r !== "header.outdated" && r !== "page.similar"); }
 }
 
 const cases = {
   "init makes a wiki in an empty folder, and new fills it"(h) {
     const { started } = h.ok("", ["init", "my notes"]);
-    assert.deepEqual([started.rules, started.git, started.warnings, started.created], ["strict", true, [], [".gitignore", "wiki.yaml"]]);
-    assert.match(started.export, /^export WIKI_VAULT='.*my notes'$/);
+    assert.deepEqual([started.rules, started.git, started.warnings, started.created], ["strict", true, [], [".gitignore", ".gitattributes", "wiki.yaml"]]);
+    assert.match(started.export, windows ? /^setx WIKI_VAULT '[A-Z]:\\.*\\my notes'$/ : /^export WIKI_VAULT='.*my notes'$/);
     assert.equal(h.git("my notes", "status", "--porcelain", "--untracked-files=all"), "");
     assert.equal(h.run("", ["init", "my notes"]).json.error.code, "exists");
     const w = "my notes";
@@ -108,7 +121,7 @@ const cases = {
       writeFileSync(join(bare.dir, ".gitconfig"), "[user]\n\tname = A\n\temail = a@example.com\n");
       bare.ok("w", ["new", "A", "--about", "x"]);
       assert.equal(bare.git("w", "status", "--porcelain", "--untracked-files=all"), "");
-    } finally { rmSync(bare.dir, { recursive: true, force: true }); }
+    } finally { rmSync(bare.dir, { recursive: true, force: true, maxRetries: 20 }); }
     mkdirSync(join(h.dir, "code")); h.git("code", "init", "-q");
     const { started } = h.ok("", ["init", "code/wiki"]);
     assert.deepEqual([started.git, started.warnings.map((w) => w.rule)], [false, ["git.none"]]);
@@ -135,8 +148,45 @@ const cases = {
     h.git("one", "add", "-f", "index.md");
     assert.match(h.ok("one", ["check"]).report.problems.find((p) => p.rule === "index.tracked").message, /git rm --cached index\.md/);
   },
+  "a clone has the same line ends, whatever its Git is set to, and an approval counts in both"(h) {
+    h.ok("", ["init", "one"]); assert.match(h.read("one/.gitattributes"), /^#.*\n\*\.md -text\n$/); assert.equal(h.git("one", "ls-files", "--", ".gitattributes"), ".gitattributes\n");
+    const digest = h.approve("one", "Use trains");
+    h.clone("one", "two", "core.autocrlf=true"); assert.deepEqual(h.seen("two", "topics/use-trains.md"), [digest, "owner-reviewed"]);
+    const next = h.approve("two", "Use boats"); h.git("one", "pull", "-q", join(h.dir, "two")); assert.deepEqual(h.seen("one", "topics/use-boats.md"), [next, "owner-reviewed"]);
+    for (const w of ["one", "two"]) assert.deepEqual(h.rules(w), []);
+  },
+  "init leaves the rules for line ends that are there, and names the line that they need"(h) {
+    for (const [n, [rules, warned]] of [["* text=auto\n", 1], ["*.md text eol=crlf\n", 1], ["*.png binary\n", 1], ["*.md -text\n", 0], ["* text=auto eol=lf\n", 0]].entries()) {
+      h.put("a" + n + "/.gitattributes", rules); const { warnings, created } = h.ok("", ["init", "a" + n]).started;
+      assert.deepEqual([h.read("a" + n + "/.gitattributes"), created.includes(".gitattributes"), h.git("a" + n, "ls-files", "--", ".gitattributes")], [rules, false, ""]);
+      assert.deepEqual(warnings.map((w) => w.rule), warned ? ["git.line_ends"] : [], rules); if (warned) assert.match(warnings[0].message, /last line of \.gitattributes.*: \*\.md -text$/);
+    }
+    // Pages that are in Git already keep the state that they have.
+    h.put("old/a.md", "x\n"); h.git("old", "init", "-q"); h.git("old", "add", "."); h.git("old", "commit", "-qm", "x"); h.clone("old", "far", "core.autocrlf=true");
+    assert.match(h.ok("", ["init", "old", "--rules", "simple"]).started.warnings.find((w) => w.rule === "git.line_ends").message, /\*\.md -text$/); assert.ok(!existsSync(join(h.dir, "old/.gitattributes")));
+    assert.match(h.ok("", ["init", "far", "--rules", "simple"]).started.warnings.find((w) => w.rule === "git.line_ends").message, /a\.md has other line ends here than in Git/); assert.ok(!existsSync(join(h.dir, "far/.gitattributes")));
+  },
+  "check and accept name a clone with other line ends, and the clone that they advise is good"(h) {
+    for (const [n, [rules, ...set]] of [["", "core.autocrlf=true"], ["", "core.autocrlf=yes"], ["* text=auto\n", "core.autocrlf=false", "core.eol=crlf"]].entries()) {
+      const one = "one" + n, bad = "bad" + n, good = "good" + n, back = "back" + n; h.ok("", ["init", one]);
+      if (rules) h.put(one + "/.gitattributes", rules); else h.git(one, "rm", "-q", "--ignore-unmatch", ".gitattributes");
+      h.git(one, "commit", "-q", "--allow-empty", "-am", "other rules"); const digest = h.approve(one, "Use trains"), wait = h.ok(one, ["suggest", "topics/late.md", "--file", "-"], h.decision("Late")).written.path;
+      h.clone(one, bad, ...set); assert.ok(h.read(bad + "/topics/use-trains.md").includes("\r\n")); assert.deepEqual(h.rules(bad), ["git.line_ends"]);
+      const done = h.accept(bad, wait); assert.deepEqual(done.warnings.map((w) => [w.path, w.rule]), [["topics/late.md", "git.line_ends"]], set.join());
+      const said = done.warnings[0].message.match(/git clone (.*) ADDRESS/)[1].split(" ").filter((a) => a !== "-c");
+      // The warning is right: the approval does not count for others.
+      h.clone(bad, good, ...said); assert.deepEqual(h.seen(good, "topics/use-trains.md"), [digest, "owner-reviewed"]); assert.equal(h.seen(good, "topics/late.md")[1], "changed-since-check");
+      assert.ok(!h.rules(good).includes("git.line_ends"));
+      // A page that has the same line ends in both places gives no warning, also in the bad clone.
+      const own = h.approve(bad, "Use boats"); h.clone(bad, back, ...said); assert.deepEqual(h.seen(back, "topics/use-boats.md"), [own, "owner-reviewed"]);
+    }
+  },
+  "a user name of Windows counts only on Windows"(h) {
+    h.ok("", ["init", "w"]); const { written } = h.run("w", ["new", "Mine", "--about", "x"], "", { USER: "", USERNAME: "anna" }).json;
+    assert.match(h.read("w/" + written.path), windows ? /person:anna/ : /person:unknown/);
+  },
   "a person reads plain text, and a program gets JSON"(h) {
-    assert.match(h.run("", ["init", "w", "--plain"]).text, /is a wiki now, with the strict rules[^]*export WIKI_VAULT=/);
+    assert.match(h.run("", ["init", "w", "--plain"]).text, windows ? /is a wiki now, with the strict rules[^]*setx WIKI_VAULT / : /is a wiki now, with the strict rules[^]*export WIKI_VAULT=/);
     assert.equal(h.run("w", ["new", "Lake", "--about", "Where to swim", "--text", "Cold.", "--plain"]).text, "Stored topics/lake.md\n");
     assert.match(h.run("w", ["find", "cold", "--plain"]).text, /^Lake  \(topics\/lake\.md\)\n    Topic, stable, unverified\n    Cold\.\n/);
     assert.match(h.run("w", ["show", "topics/lake.md", "--plain"]).text, /Digest sha256:[0-9a-f]{64}\n\n---\ntype: "Topic"/);
@@ -153,6 +203,6 @@ for (const [name, check] of Object.entries(cases)) {
   const h = new Home();
   try { check(h); console.log("ok " + name); }
   catch (e) { failed++; console.log("FAILED " + name + "\n    " + String(e.stack).split("\n").slice(0, 14).join("\n    ").slice(0, 1500)); }
-  finally { rmSync(h.dir, { recursive: true, force: true }); }
+  finally { rmSync(h.dir, { recursive: true, force: true, maxRetries: 20 }); }
 }
 process.exitCode = failed ? 1 : 0;

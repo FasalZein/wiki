@@ -95,7 +95,7 @@ fn read_talk(line: [u8], q: SessionQuery, query: Vec<Vec<u8>>, stem: Vec<str>, m
 /// worktrees of a repository do. A folder in which Pi itself keeps worktrees says nothing.
 pub fn folder_fits(folder: str, names: Vec<str>) -> bool {
     if names.is_empty() { return true }
-    let low = std.text.ascii_lower_str(folder)
+    let low = std.text.ascii_lower_str(slashes(folder))
     let own: Vec<str> = if low.contains("/.pi/") { low.split("/worktrees/") } else { [low.clone()] }
     for part in own[own.len() - 1].split("/") {
         for name in names {
@@ -165,8 +165,8 @@ fn scan_session(fd: std.os.Fd, q: SessionQuery, query: Vec<Vec<u8>>, stem: Vec<s
 /// it could lead anywhere or to a file that is read already. One that could hide sessions is named in `bad`.
 fn add_session(path: str, kind: std.sys.FileKind, since: i64, mut out: Vec<SessionFile>, mut bad: Vec<str>) needs { std.sys.Fs } {
     if kind is .Symlink {
-        // With a slash at the end, `stat` looks at the folder behind the link.
-        let folder = match (try std.sys.Fs.stat("$path/")) { .Ok(st) => st.kind is .Dir, .Err(_) => false }
+        // `stat` looks at the link itself, so ask for the place behind it.
+        let folder = match (try std.sys.Fs.stat((try std.path.resolve(path)).ok() ?? path)) { .Ok(st) => st.kind is .Dir, .Err(_) => false }
         if folder || path.ends_with(".jsonl") { bad.push("$path: a link, not followed") }
         return
     }
@@ -182,13 +182,13 @@ fn add_session(path: str, kind: std.sys.FileKind, since: i64, mut out: Vec<Sessi
 fn session_files(root: str, since: i64, mut bad: Vec<str>) -> Vec<SessionFile> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<SessionFile> = []
     for d in std.sys.Fs.list(root)? {
-        if !(d.kind is .Dir) { add_session("$root/${d.name}", d.kind, since, mut out, mut bad); continue }
+        if !(d.kind is .Dir) { add_session(native("$root/${d.name}"), d.kind, since, mut out, mut bad); continue }
         let entries: Vec<std.sys.DirEntry> = []
         match (try std.sys.Fs.list("$root/${d.name}")) {
             .Ok(found) => { entries = found }
             .Err(e) => { if !(e.kind is .NotFound) { bad.push("${d.name}: ${e.kind}") }; continue }
         }
-        for f in entries { add_session("$root/${d.name}/${f.name}", f.kind, since, mut out, mut bad) }
+        for f in entries { add_session(native("$root/${d.name}/${f.name}"), f.kind, since, mut out, mut bad) }
     }
     out.sort_by { a, b => if a.mtime > b.mtime { .Less } else if a.mtime < b.mtime { .Greater } else { std.text.cmp(a.path, b.path) } }
     out
@@ -208,7 +208,7 @@ pub fn search_sessions(root: str, q: SessionQuery) -> SessionsFound needs { std.
     let late = false
     let left = files.len()
     for f in files {
-        if f.path == q.own_file { out.own_session_left_out = true; left -= 1; continue }
+        if f.path == native(q.own_file) { out.own_session_left_out = true; left -= 1; continue }
         let one = Scanned { outcome: .Read, folder: "", broken: 0, words: 0, time: 0, role: "", line: "" }
         match (try scan_file(f.path, q, query, stem, mut buf, mut w)) {
             .Ok(done) => { one = done }

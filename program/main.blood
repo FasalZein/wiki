@@ -8,7 +8,8 @@ wiki [--vault DIR] COMMAND        a wiki of Markdown files, for people and their
 
 Start
   init [DIR] [--rules strict|simple]
-                       make a folder a wiki; files that are there stay as they are
+                       make a folder a wiki; files that are there stay as they are. It also tells Git
+                       to leave the line ends of pages alone (.gitattributes)
   new TITLE [--about TEXT] [--text TEXT | --file FILE] [--source WHERE]...
       [--project NAME | --personal] [--type TYPE] [--name FILE-NAME]
                        make a page; the program writes the header
@@ -160,7 +161,7 @@ fn sessions_root() -> str needs { std.sys.Env } {
     if !own.is_empty() { return own }
     let agent = std.sys.Env.var("PI_CODING_AGENT_DIR") ?? ""
     if !agent.is_empty() { return "$agent/sessions" }
-    "${std.sys.Env.var("HOME") ?? ""}/.pi/agent/sessions"
+    "${home()}/.pi/agent/sessions"
 }
 
 struct Args { words: Vec<str>, values: Map<str, Vec<str>> }
@@ -197,20 +198,21 @@ fn index_file(vault: str, chosen: str) -> str needs { std.sys.Fs, std.sys.Env } 
     let file = chosen.clone()
     if file.is_empty() {
         let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
-        if base.is_empty() { base = "${std.sys.Env.var("HOME") ?? ""}/.cache" }
-        if !base.starts_with("/") { fail refuse("usage", "Set HOME, XDG_CACHE_HOME or --index") }
-        file = "$base/wiki/${std.text.fmt_hex_u64(std.hash.xxh64(vault, 0), 16)}.idx"
+        if base.is_empty() { base = "${home()}/.cache" }
+        if !is_full(base) { fail refuse("usage", "Set HOME, XDG_CACHE_HOME or --index") }
+        file = native("$base/wiki/${std.text.fmt_hex_u64(std.hash.xxh64(vault, 0), 16)}.idx")
     }
-    let dir = (try std.path.parent(file)).ok() ?? "."
+    let dir = (try folder_above(file)).ok() ?? "."
     if dir.is_empty() { dir = "." }
     // Look before making the folder, so that a refused path leaves nothing behind.
     let probe = dir.clone()
     while !std.sys.Fs.exists(probe)? {
-        probe = (try std.path.parent(probe)).ok() ?? "."
+        probe = (try folder_above(probe)).ok() ?? "."
         if probe.is_empty() { probe = "." }
     }
-    let real = std.path.resolve(probe)?
-    if real == vault || real.starts_with("$vault/") { fail refuse("usage", "The index must be outside the vault") }
+    // A name in it tells whether the folder is the vault or lies in it, also where capital letters do not count.
+    let real = full_folder(probe)?
+    if std.path.is_under_in(std.path.host_flavor(), "$real/x", vault) { fail refuse("usage", "The index must be outside the vault") }
     std.sys.Fs.make_dir_all(dir)?
     file
 }
@@ -251,6 +253,8 @@ pub fn run(argv: Vec<str>) -> u8
         fail refuse("usage", if all[at].args == 0 { "$name takes no argument" } else { "$name takes one argument; put words with spaces in quotes" })
     }
     let arg = if a.words.len() == 2 { a.words[1].clone() } else { "" }
+    // Windows completes the path of a page with backslashes.
+    if name != "init" && name != "new" && name != "find" && name != "match" { arg = slashes(arg) }
     if name == "version" { std.sys.Stdio.write_out("wiki $VERSION\n")?; return 0 }
     if is_human(a.get("--by")) { fail refuse("owner", "--by names an agent, a program or a person, without \"human:\". Only accept --owner writes an approval of the owner") }
     if !find_secrets(a.get("--by")).is_empty() || (name != "find" && !find_secrets(arg).is_empty()) { fail refuse("secret", "The name or the path looks like it holds a secret, and Git would keep it for good") }
@@ -263,14 +267,14 @@ pub fn run(argv: Vec<str>) -> u8
         let rules = if a.has("--rules") { a.get("--rules") } else { "strict" }
         if rules != "strict" && rules != "simple" { fail refuse("usage", "--rules is strict or simple") }
         std.sys.Fs.make_dir_all(dir)?
-        let root = std.path.resolve(dir)?
+        let root = full_folder(dir)?
         let done = init(Place { root: root.clone(), index: index_file(root, a.get("--index"))?, by: a.get("--by"), strict: rules == "strict" })?
         say(plain, plain_started(done), InitOut { ok: true, started: done })?
         return 0
     }
     if chosen.is_empty() { fail refuse("usage", "Which wiki? Set WIKI_VAULT or give --vault DIR. \"wiki init DIR\" starts a new one") }
     if !std.sys.Fs.exists(chosen)? { fail refuse("usage", "There is no folder $chosen. \"wiki init $chosen\" starts a wiki there") }
-    let root = std.path.resolve(chosen)?
+    let root = full_folder(chosen)?
     if !is_wiki(root) { fail refuse("usage", "This folder is not a wiki yet: $root. \"wiki init $root\" makes it one, and leaves the files in it as they are") }
     let strict = read_settings(root)?.strict
 
@@ -350,7 +354,7 @@ pub fn run(argv: Vec<str>) -> u8
     } else if name == "new" {
         if a.has("--file") && a.has("--text") { fail refuse("usage", "Use --file or --text, not both") }
         let body = if a.has("--file") { input(a.get("--file"))? } else { a.get("--text") }
-        let user = std.sys.Env.var("USER") ?? ""
+        let user = user_name()
         let author = if a.has("--by") { a.get("--by") } else if user.is_empty() { "person:unknown" } else { "person:$user" }
         let done = new_page(p, NewPage { title: arg, kind: a.get("--type"), project: a.get("--project"), personal: a.has("--personal"), name: a.get("--name"),
             about: a.get("--about"), sources: a.values.get_cloned("--source") ?? [], body, author })?
@@ -404,7 +408,9 @@ fn report(code: str, message: str, problems: Vec<Problem>) -> u8 needs { std.sys
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
-    try { run(std.os.args())? } catch {
+    let argv = std.os.args()
+    if std.os.target() is .Windows { if argv.len() > 2 && argv[0] == GIT_KEEPER { return provide { Console } { keep_git(argv) } } }
+    try { run(argv)? } catch {
         Failure { code, message, problems } => report(code, message, problems)
         std.sys.IoError { path, kind } => if kind is .TimedOut { report("busy", "Another writer held the lock for $WAIT_S seconds; try again", []) } else { report("io", "$kind: $path", []) }
         BadIndex { .. } => report("internal", "The new index did not open", [])

@@ -1,10 +1,11 @@
 // Drives find --github and find --sessions as real processes, with a fake gh and made-up session files.
 // Usage: node test/places.mjs <path of the wiki program>
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, rmSync, chmodSync, utimesSync, existsSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, rmSync, utimesSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, delimiter } from "node:path";
 import assert from "node:assert/strict";
+import { fakeGh, hideFile } from "./system.mjs";
 
 const program = resolve(process.argv[2] ?? "");
 const base = mkdtempSync(join(tmpdir(), "wiki-places-")), vault = join(base, "vault"), bin = join(base, "bin"), logs = join(base, ".pi/agent/sessions");
@@ -22,20 +23,9 @@ const step = (name) => console.log("ok " + name);
 const files = (dir) => readdirSync(dir, { recursive: true }).sort().map((n) => { const s = statSync(join(dir, n)); return [n, s.isDirectory() ? 0 : s.size, s.isDirectory() ? 0 : s.mtimeMs]; });
 
 try {
-  // A gh that answers for owner/demo and does what GH_MODE says for owner/other. It notes every call.
   const gh = (repo) => JSON.stringify([{ title: "Lock " + repo, state: "OPEN", url: "https://github.com/" + repo + "/issues/7", updatedAt: "2026-12-01T00:00:00Z", isPullRequest: false, body: "Intro\nworktree uses " + secret + " here", repository: { name: "x", nameWithOwner: repo } }]);
   writeFileSync(join(base, "demo.json"), gh("owner/demo")); writeFileSync(join(base, "moved.json"), gh("owner/renamed"));
-  writeFileSync(join(bin, "gh"), `#!/bin/sh
-printf '%s\\n' "$*" >> "${base}/calls"
-case "$*" in *owner/other*) case "$GH_MODE" in
-  fail) echo "HTTP 401: Bad credentials ${secret}" >&2; exit 1;;
-  hang) exec sleep 20;;
-  junk) echo "<html>"; exit 0;;
-  moved) cat "${base}/moved.json"; exit 0;;
-  esac; echo '[]';;
-*) cat "${base}/demo.json";; esac
-`);
-  chmodSync(join(bin, "gh"), 0o755);
+  Object.assign(env, fakeGh(bin, base, secret));
   run(["index"]); run(["find", "x"]);
   const before = [files(vault), files(join(base, ".cache"))];
 
@@ -93,7 +83,7 @@ case "$*" in *owner/other*) case "$GH_MODE" in
   assert.equal(run(["find", "zebra", "--sessions", "--since", "soon"]).json.error.code, "usage");
   step("sessions: window, folder, own session, excerpt");
 
-  chmodSync(near, 0);
+  hideFile(near);
   const locked = run(["find", "zebra crossing", "--sessions"], { PI_SESSION_FILE: own });
   assert.deepEqual([locked.code, locked.json.sessions.ok, locked.json.sessions.total, locked.json.sessions.matches.length], [1, false, null, 1]);
   assert.match(locked.json.sessions.error, /near\.jsonl/);
@@ -129,4 +119,4 @@ case "$*" in *owner/other*) case "$GH_MODE" in
   assert.deepEqual([files(vault), files(join(base, ".cache"))], before);
   assert.ok(!existsSync(join(base, "nowhere")));
   step("neither place changed the vault or the index");
-} finally { rmSync(base, { recursive: true, force: true }); }
+} finally { rmSync(base, { recursive: true, force: true, maxRetries: 20 }); }

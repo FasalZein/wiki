@@ -1,0 +1,59 @@
+namespace wiki
+
+test "names that Windows does not hold are known" {
+    for bad in ["con", "CON.md", "nul.tar.md", "Aux .md", "com1.md", "LPT9", "com¹.md", "a:b.md", "what?.md", "a*b", "x|y", "\"x\".md", "<a>", "end.", "end ", "conout$$"] { assert !windows_fault(bad).is_empty() }
+    for good in ["contact.md", "console.md", "com.md", "com10.md", "lpt.md", "null.md", "a.b.md", ".x", "über.md", "auxiliary", "Lake (1).md"] { assert windows_fault(good).is_empty() }
+}
+
+test "a line for PowerShell keeps every sign of the path" {
+    assert powershell_word("C:\\Users\\me\\notes") == "C:\\Users\\me\\notes"
+    assert powershell_word("C:\\my notes") == "'C:\\my notes'"
+    assert powershell_word("C:\\it's $$x") == "'C:\\it''s $$x'"
+    assert powershell_word("C:\\Anna’s ‘a‚b‛") == "'C:\\Anna’’s ‘‘a‚‚b‛‛'"
+}
+
+test "the process in between takes only Git commands as this program writes them" {
+    for good in ["init -q", "status --porcelain=v1 -z --no-renames --untracked-files=all -- a.md --edit", "ls-tree -r -z --name-only 0123abcd", "check-attr -z text eol -- a.md",
+        "-c commit.gpgSign=false commit -q --only -m --edit -m x -- a.md", "-c commit.gpgSign=false commit -q --only -F f --pathspec-from-file=p --pathspec-file-nul"] { assert own_git(good.split(" ")) }
+    for bad in ["cmd.exe /c calc", "calc", "", "-c", "-c alias.x=!calc x", "-c commit.gpgSign=false alias", "-c commit.gpgSign=false status", "-c commit.gpgSign=false commit --edit", "commit -q -S", "commit -q --only -- a.md", "commit", "commit -m x -e",
+        "init --template=x", "diff --ext-diff", "status -v", "--exec-path=x status", "ls-files -m x", "difftool -x calc", "rev-parse x", "-- status"] { assert !own_git(bad.split(" ")) }
+}
+
+test "a literal prefix of Windows goes away where a plain path says the same" {
+    assert plain_prefix("\\\\?\\C:\\a b") == "C:\\a b"
+    assert plain_prefix("\\\\?\\UNC\\server\\share\\x") == "\\\\server\\share\\x"
+    for same in ["C:\\a", "\\\\server\\share", "/home/me", "\\\\?\\Volume{1}\\x"] { assert plain_prefix(same) == same }
+}
+
+test "paths go into groups that lose and repeat none" {
+    let paths: Vec<str> = []
+    for i in 0..3000 { paths.push("projects/some-project/page-number-$i.md") }
+    let all: Vec<str> = []
+    let some = groups(paths, 20_000)
+    assert some.len() > 1 && groups(paths, std.u64.MAX).len() == 1
+    for g in some {
+        let size: u64 = 0
+        for p in g { all.push(p.clone()); size += p.len() + 3 }
+        assert size <= 20_000 || g.len() == 1
+    }
+    assert all == paths
+    assert groups([], 20_000).len() == 1
+}
+
+test "a page with the line ends of Windows is read like any other" {
+    let text = "---\r\ntype: Runbook\r\ntitle: Free the port\r\nstatus: draft\r\nasked_as:\r\n  - port taken\r\n---\r\n## When to use\r\n\r\nx\r\n\r\n## Steps\r\n\r\ny\r\n"
+    let page = read_page(text)?
+    assert page.kind == "Runbook" && page.title == "Free the port" && page.status == "draft"
+    assert page.asked_as == ["port taken"]
+    let shape = outline(page.body)
+    assert shape.headings.len() == 2 && shape.headings[0].text == "When to use"
+    assert section_text(page.body, shape.headings, 1) == "## Steps\r\n\r\ny\r\n"
+    assert merge_mark("a\r\n<<<<<<< HEAD\r\nx\r\n=======\r\ny\r\n>>>>>>> b\r\n") == .Some(2)
+    let set = set_header(text, "status", "stable")?
+    assert read_page(set)?.status == "stable" && read_page(set)?.body == page.body
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.write("/v/wiki.yaml", std.bytes.of_str("# x\r\nrules: simple\r\n"))?
+        assert !read_settings("/v")?.strict
+    }
+}

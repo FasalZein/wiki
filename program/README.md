@@ -23,9 +23,25 @@ node test/places.mjs /tmp/wiki     # GitHub and session search, with a fake gh
 node test/secrets.mjs /tmp/wiki    # secrets made up at run time: refused, and not in Git
 ```
 
+### On Windows
+
+You need the Windows version of Blood 0.0.23, LLVM with Clang 16 or later, the Visual Studio Build Tools for C++ with a Windows SDK, Git and Node. Clone with `git clone -c core.autocrlf=false`, because other line ends in the source change the texts of the program. In `program/`, in PowerShell:
+
+```powershell
+$env:BLOOD_QUERY_V2_COLD = "1"
+blood pkg fetch
+blood test --timeout=100
+./build-windows.ps1 -Out wiki.exe
+foreach ($t in "start", "windows", "places", "secrets", "safety", "everyday") { node test/$t.mjs wiki.exe }
+```
+
+`build-windows.ps1` puts the C runtime into the program. `blood build` alone makes a program that needs `VCRUNTIME140.dll`, which some Windows computers lack (compiler issue 1470). `test/windows.mjs` tests what only Windows has. `places.mjs` makes symbolic links, so it needs an administrator or the developer mode of Windows.
+
+The workflow `.github/workflows/windows.yml` does all this on GitHub for each push to the branches `windows` and `main`, and when somebody starts it by hand. It keeps the download `wiki-VERSION-windows-x86_64.zip` and its `.sha256` as an artifact.
+
 The test scripts run real processes in temporary folders.
 
-`../release.sh` makes the download in `../dist/`: the program and every file in Git. It builds from the last commit, runs the tests on that build, and refuses while something is not committed. Set `BLOOD` to the compiler when it is not in `PATH`. `../release.sh linux` makes the two downloads for Linux in Docker; the head of the script says what it needs.
+`../release.sh` makes the download in `../dist/`: the program and every file in Git. It builds from the last commit, runs the tests on that build, and refuses while something is not committed. Set `BLOOD` to the compiler when it is not in `PATH`. `../release.sh linux` makes the two downloads for Linux in Docker; the head of the script says what it needs. It takes only the compiler with the checksum in the script.
 
 ## Ranking
 
@@ -42,6 +58,6 @@ The score of a page is the sum of three parts. The settings were tuned on test q
 
 ## Where things are
 
-`main` is the command line. `start` makes a wiki and a new page. `settings` reads `wiki.yaml`. `plain` writes the text for a terminal. `vault` lists files and names places. `note`, `page` and `markdown` read a page. `words`, `index`, `sync` and `find` are the search. `match` and `links` handle paths. `show` prints a page. `github` and `sessions` search outside the wiki, and `places` holds what they share. `check` and `secrets` hold the rules. `git` holds the queue of changes for Git, commits them and reads old versions. `write` holds every change to a page and the whole life of a suggestion. `generate` makes the generated lists. All files end in `.blood`; tests of the code are in `*_tests.blood`.
+`main` is the command line. `start` makes a wiki and a new page. `settings` reads `wiki.yaml`. `plain` writes the text for a terminal. `vault` lists files and names places. `note`, `page` and `markdown` read a page. `words`, `index`, `sync` and `find` are the search. `match` and `links` handle paths. `show` prints a page. `github` and `sessions` search outside the wiki, and `places` holds what they share. `check` and `secrets` hold the rules. `git` holds the queue of changes for Git, commits them and reads old versions. `write` holds every change to a page and the whole life of a suggestion. `generate` makes the generated lists. `system` holds what differs on Windows. All files end in `.blood`; tests of the code are in `*_tests.blood`.
 
 Commands, output and limits are in [docs/commands.md](../docs/commands.md), and the page format in [docs/format.md](../docs/format.md).

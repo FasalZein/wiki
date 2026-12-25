@@ -6,6 +6,8 @@ Three parts. Each one works alone.
 - [A team](#a-team)
 - [An AI agent](#an-ai-agent)
 
+On Windows, read [Windows](#windows) too.
+
 Install `wiki` first, as the [README](../README.md#install) says.
 
 ## A person alone
@@ -17,7 +19,7 @@ wiki init ~/notes
 export WIKI_VAULT=~/notes
 ```
 
-Put the `export` line into `~/.zshrc` or `~/.bashrc` too.
+Put the `export` line into `~/.zshrc` or `~/.bashrc` too. On Windows, see [Windows](#windows).
 
 ```sh
 wiki new "Sourdough bread" --about "How we bake the weekly bread" --text "Feed the starter the evening before."
@@ -90,6 +92,8 @@ git clone ADDRESS ~/team-wiki
 export WIKI_VAULT=~/team-wiki
 wiki index
 ```
+
+On Windows, a wiki without the line `*.md -text` in `.gitattributes` needs another `git clone` line, see [Line ends](#windows).
 
 The settings file `wiki.yaml` is in Git, so everybody has the same [rules](format.md#strict-and-simple). Each person needs a name and email in Git.
 
@@ -212,3 +216,36 @@ Suggestions wait in the inbox until somebody accepts them. That can be you. It c
 ### Pi
 
 For the Pi agent there is an extension that adds the `Wiki page:` line by itself. See [pi-pointer/README.md](../pi-pointer/README.md). `wiki find --sessions` also searches old Pi sessions.
+
+## Windows
+
+The commands are the same. These things differ.
+
+**Where the wiki is.** Run this once in PowerShell, then open a new window:
+
+```powershell
+wiki init "$HOME\notes"
+setx WIKI_VAULT "$HOME\notes"
+```
+
+**Paths.** The program takes `topics\bread.md` and `topics/bread.md` for the same page. In answers, links and `applies_to` a path always has `/`.
+
+**Names.** Windows has names that no file can have, such as `con.md`, `nul.md` or a name with `:` or `?`. The program refuses them on Windows. On a Mac and on Linux it does not, and then Git on Windows cannot fetch the page. In a team with Windows computers, avoid them.
+
+**Line ends.** Git for Windows is often set to write other line ends into your files than it stores (`core.autocrlf`). The digest of a page then differs from that on other computers, and a page that somebody checked looks changed. `wiki init` prevents this: it writes the file `.gitattributes` with the line `*.md -text`, and Git then leaves the line ends of pages alone in every clone. When the folder already has a `.gitattributes`, or pages in Git, `init` changes nothing, and warns when the line is needed.
+
+The warning `git.line_ends` from `check`, or after a change, means that this folder already has other line ends than Git. An approval that you give here does not count for others. To repair it:
+
+1. Run `wiki index`, which commits changes that still wait. Commit your own edits, then run `git push`.
+2. Clone into a new folder: `git clone -c core.autocrlf=false -c core.eol=lf ADDRESS`. Set `WIKI_VAULT` to it.
+3. Keep the old folder for now. Copies of old texts in `.wiki/kept/`, and notes about changes that wait for a commit in `.wiki/git/`, are only there. Copy what you need, and delete the old folder only then.
+4. In the new folder, make `*.md -text` the last line of `.gitattributes`, commit it and push. Others who have the warning clone again too.
+5. For each page that you approved in the old folder, use `suggest` and `accept` again.
+
+**Files that are open.** Some programs keep a file to themselves while it is open. Then the program answers `busy` and stores nothing. Close the file there and repeat the command.
+
+**Text from PowerShell.** Give a text with `--file FILE` instead of a pipe into `--file -`: Windows PowerShell 5.1 replaces letters such as `é` with `?` in a pipe. Save the file as UTF-8. To read the output of `wiki` into another command, first run:
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+```

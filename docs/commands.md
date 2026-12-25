@@ -21,7 +21,7 @@ Options for every command:
 
 ### `init [DIR] [--rules strict|simple] [--by NAME]`
 
-Makes a folder a wiki: it writes `wiki.yaml`, adds the lists to `.gitignore`, starts a Git repository and writes the lists. Files that are there stay as they are, and are not committed. Without `DIR` it takes `--vault`, or else the current folder. The rules are `strict` by default. It warns about a folder such as `Inbox/`, which differs from one of the program's folders only in capital letters.
+Makes a folder a wiki: it writes `wiki.yaml`, adds the lists to `.gitignore`, starts a Git repository and writes the lists. It also writes `.gitattributes` with the line `*.md -text`, so that Git gives a page the same line ends on every computer. When there is a `.gitattributes` already, or pages are in Git, it writes none, and warns with `git.line_ends` when the line is needed. Files that are there stay as they are, and are not committed. Without `DIR` it takes `--vault`, or else the current folder. The rules are `strict` by default. It warns about a folder such as `Inbox/`, which differs from one of the program's folders only in capital letters.
 
 ### `new TITLE`
 
@@ -60,11 +60,11 @@ Prints a page with its digest, trust, age and backlinks. JSON also has its links
 
 ### `inbox`
 
-Lists the suggestions that wait, with target, digest, whether the owner is needed, and whether each is `new`, `replace` or `outdated` (the page changed since).
+Lists the suggestions that wait, with target, digest, whether the owner is needed (also when the live page cannot be read), and whether each is `new`, `replace` or `outdated` (the page changed since).
 
 ### `match FILE`
 
-Prints `Title (path)` for each live page whose `applies_to` covers the file. `FILE` is a path, or `repository:path`. It prints nothing when no page does, or when the file is in no Git repository. The repository name is the last part of its `origin` address, so worktrees and renamed folders work; without an origin it is the name of the main checkout's folder. A relative file name with a colon goes in as `./name`.
+Prints `Title (path)` for each live page whose `applies_to` covers the file. `FILE` is a path, or `repository:path`. It prints nothing when no page does, or when the file is in no Git repository. The repository name is the last part of its `origin` address, so worktrees and renamed folders work; without an origin it is the name of the main checkout's folder. A relative file name with a colon goes in as `./name`. On Windows a path such as `C:\code\shop\a.ts` works too.
 
 ### `patterns`
 
@@ -72,7 +72,7 @@ Path, title and `applies_to` of every live page, as JSON.
 
 ## Change
 
-Each change goes into Git. `--by NAME` says who makes it. `--by` cannot start with `human:`, and a `--by` or a path that looks like a secret is refused. A path must have the same capital and small letters as on the disk.
+Each change goes into Git. `--by NAME` says who makes it. `--by` cannot start with `human:`, and a `--by` or a path that looks like a secret is refused. A path must have the same capital and small letters as on the disk. On Windows it may have `\` for `/`, and names that Windows cannot hold, such as `con.md`, are refused.
 
 ### `write PATH --file FILE [--expect DIGEST] [--by NAME]`
 
@@ -139,18 +139,19 @@ The codes are `usage`, `not_found`, `conflict`, `owner`, `secret`, `invalid`, `e
 
 ## Good to know
 
-- **Busy.** `busy` means that nothing was stored: repeat the call. A writer waits up to 30 seconds for another one. The new text replaces the old in one step, so a crash leaves the old page or the new one.
+- **Busy.** `busy` means that nothing was stored: repeat the call. A writer waits up to 30 seconds for another one. On Windows it also comes when another program has the page open and lets nobody replace it. The new text replaces the old in one step, so a crash leaves the old page or the new one.
 - **A stored change is a success.** When the index, the lists or the commit fail afterwards, the result has `ok: true` and a warning (`index.behind`, `git.commit`). Do not repeat the change.
 - **Git hooks and commit signing are off** for the program's commits. Git variables of the caller, such as `GIT_DIR`, have no effect.
 - **Commits.** A commit holds exactly the files that the program touched. Changes at the same moment can share one commit, whose message lists each of them. Your other uncommitted files stay as they are.
 - **Old texts.** Before the program replaces a text that is not in Git, such as your edit, it commits that text. When Git cannot take it (no repository, an open merge, an ignored file), the program first puts a copy into `.wiki/kept/`, and the warning `git.old_text` names the copy. If the copy fails, the page stays as it is. `.wiki/kept/` is on this computer only. Delete the copies that you do not need.
 - **Secrets.** The program refuses to store or commit text that looks like a secret, also a change that you made by hand. It refuses one in `--by`, in a path or in a file name too. It does not stop your own `git commit`; `check` finds a secret in the text of a page.
-- **A failed commit** leaves a note in `.wiki/git/`, and the next commit takes those files along. A file that Git ignores holds back only its own change. A Git step that hangs is told to stop after 20 seconds.
+- **Line ends.** `check`, and each change to such a page, warns with `git.line_ends` when a page has the line ends of Windows here and those of Unix in Git. Its digest then differs on other computers, and an approval that is given here does not count there. The [guide](guide.md#windows) says what to do.
+- **A failed commit** leaves a note in `.wiki/git/`, and the next commit takes those files along. A file that Git ignores holds back only its own change. So does a file that cannot be read, for example because another program holds it: nobody knows whether it holds a secret, so it waits for the next commit. A Git step that hangs is told to stop after 20 seconds.
 - **Lists you wrote.** `check` also names lists that the program does not renew, such as `projects/index.md`.
 - **Dead links** do not stop a write, because two new pages may link to each other. They come back as warnings, and `check` reports them.
 - **What a search leaves out.** Replaced, suggested and archived pages need their switch. `left_out` counts the matches among them. `total` counts all matches, so you can see that `--limit` cut the list.
 - **Common English words** such as `where`, `is` and `the` are left out of a query that has other words. Two to four key words find more than a sentence.
-- **The search index** is in `~/.cache/wiki/`, or `$XDG_CACHE_HOME/wiki/`. You can delete it.
+- **The search index** is in `~/.cache/wiki/`, or `$XDG_CACHE_HOME/wiki/`. On Windows `~` is `%USERPROFILE%`, unless `HOME` is set. You can delete it.
 
 ## Search outside the wiki
 
@@ -174,6 +175,7 @@ This guards against mistakes. It is not proof of identity. Any process that can 
 - An edit that keeps both the size and the modification time of a file is seen only by `sync --full`.
 - An editor does not take the program's lock. A save in the moment between the digest check and the replacement is lost from the wiki; Git or the editor's history may still have it.
 - The secret check knows common token forms, private keys, logins after `Basic`, webhook addresses, passwords in addresses, and random values after a name with password, secret, token, credential, cookie or a name that ends in key. It can miss a secret, for example a short password or one made of words. It lets a password for a database on this computer pass, and the value of ordinary keys such as `cache_key`.
+- A secret that somebody saves in a waiting page in the moment between the secret check and the commit gets into Git.
 - A writer that is killed between storing and committing leaves its files uncommitted until the next change.
 - While a Git merge is open, the program cannot commit. Changes are stored with a warning.
 - When a commit is already failing, your edit to one of the waiting files goes into the later commit too.
